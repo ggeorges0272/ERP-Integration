@@ -27,6 +27,7 @@ describe('Abgleich aus SevDesk (Pull)', () => {
 
     const r = await pullFromSevdesk(db, client);
     expect(r).toEqual({ suppliers: { created: 1, updated: 0 }, articles: { created: 1, updated: 0 } });
+    expect(listSuppliers(db)[0].customer_number).toBeNull(); // SevDesk-Kundennr. ≠ unsere Kundennr. beim Lieferanten
     expect(listSuppliers(db).map((s) => s.name)).toEqual(['Lieferant A']);
     expect(listArticles(db)[0]).toMatchObject({ sevdesk_id: '50', stock: 100, purchase_price: 0.1, sev_client_id: '42' });
 
@@ -269,6 +270,19 @@ describe('Übertragung nach SevDesk (Push)', () => {
     expect(getSupplier(db, sup.id).sevdesk_id).toBe(fake.contacts[0].id);
     expect(getArticle(db, art.id).sevdesk_id).toBe(fake.parts[0].id);
     expect(outboxSummary(db).entries).toHaveLength(0);
+  });
+
+  it('verknüpft unbestätigte Anlagen nicht mit gleichnamigen fremden Kontakten', async () => {
+    const sup = createSupplier(db, { name: 'Müller GmbH' });
+    fake.loseCreateResponse.add('/Contact');
+    await pushToSevdesk(db, client); // unser Kontakt entsteht, Antwort geht verloren
+    const ours = fake.contacts[0];
+    // Jemand legt in SevDesk einen gleichnamigen Lieferanten an – er steht in der Liste vorne.
+    fake.contacts.unshift({ id: '777', name: 'Müller GmbH', category: { id: '2' } });
+    await pullFromSevdesk(db, client);
+    expect(getSupplier(db, sup.id).sevdesk_id).toBe(ours.id);
+    expect(listSuppliers(db).map((s) => s.sevdesk_id).sort()).toEqual([ours.id, '777'].sort());
+    expect(fake.contacts).toHaveLength(2);
   });
 
   it('wartet bei Serverfehlern und versucht es später erneut', async () => {

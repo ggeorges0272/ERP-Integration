@@ -21,6 +21,8 @@ export interface SevdeskContact {
   surename?: string | null;
   familyname?: string | null;
   customerNumber?: string | null;
+  /** Freitext; die App legt hier beim Anlegen eine eindeutige Referenz ab. */
+  description?: string | null;
   category?: { id: string } | null;
   update?: string;
 }
@@ -38,6 +40,8 @@ export interface SevdeskPart {
   category?: { id: string } | null;
   sevClient?: { id: string } | null;
   status?: string | number | null;
+  /** Interner Kommentar; die App legt hier beim Anlegen eine eindeutige Referenz ab. */
+  internalComment?: string | null;
   update?: string;
 }
 
@@ -170,11 +174,12 @@ export class SevdeskClient {
     });
   }
 
-  async createSupplier(input: { name: string; customerNumber?: string }): Promise<SevdeskContact> {
+  /** `ref` ist eine eindeutige Referenz, an der eine unbestätigte Anlage wiedererkannt wird. */
+  async createSupplier(input: { name: string; ref: string }): Promise<SevdeskContact> {
     const res = await this.request<{ objects: SevdeskContact }>('POST', '/Contact', {
       json: {
         name: input.name,
-        customerNumber: input.customerNumber || undefined,
+        description: input.ref,
         category: { id: SUPPLIER_CATEGORY_ID, objectName: 'Category' },
         status: 1000,
       },
@@ -201,6 +206,8 @@ export class SevdeskClient {
     pricePurchase?: number;
     priceNet?: number;
     unityId?: string;
+    /** Eindeutige Referenz, an der eine unbestätigte Anlage wiedererkannt wird. */
+    ref: string;
   }): Promise<SevdeskPart> {
     const res = await this.request<{ objects: SevdeskPart }>('POST', '/Part', {
       json: {
@@ -213,6 +220,7 @@ export class SevdeskClient {
         taxRate: input.taxRate,
         pricePurchase: input.pricePurchase,
         priceNet: input.priceNet,
+        internalComment: input.ref,
         status: 100,
       },
     });

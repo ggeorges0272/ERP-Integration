@@ -59,7 +59,7 @@ export class FakeSevdesk {
     }
     if (method === 'POST' && path === '/Contact') {
       const b = body as any;
-      const c = { id: String(this.nextId++), name: b.name, customerNumber: b.customerNumber, category: { id: String(b.category.id) } };
+      const c = { id: String(this.nextId++), name: b.name, description: b.description, category: { id: String(b.category.id) } };
       this.contacts.push(c);
       if (this.loseCreateResponse.delete('/Contact')) throw new TypeError('fetch failed');
       return json({ objects: c }, 201);
@@ -89,6 +89,7 @@ export class FakeSevdesk {
         id: String(this.nextId++),
         name: b.name,
         partNumber: b.partNumber,
+        internalComment: b.internalComment,
         stock: String(b.stock),
         stockEnabled: '1',
         taxRate: String(b.taxRate),

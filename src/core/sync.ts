@@ -14,6 +14,7 @@ import {
 } from './sevdesk/client';
 import { readFileSync } from 'node:fs';
 import { basename } from 'node:path';
+import { randomUUID } from 'node:crypto';
 
 /**
  * Klärt eine Rechnung mit unklarem Übertragungsstatus.
@@ -46,12 +47,11 @@ export function resolveUnclearInvoice(db: DB, invoiceId: number, existsInSevdesk
 
 // --- Abgleich unbestätigter Anlagen ------------------------------------------
 
-function markInflight(db: DB, entry: OutboxEntry, payload: Record<string, unknown>): void {
-  db.prepare('UPDATE sync_outbox SET payload = ? WHERE id = ?').run(JSON.stringify({ ...payload, inflight: true }), entry.id);
-}
-
-function sameName(a: string, b: string): boolean {
-  return a.trim().toLowerCase() === b.trim().toLowerCase();
+/** Setzt den Write-Ahead-Marker und liefert die eindeutige Referenz der Anlage. */
+function markInflight(db: DB, entry: OutboxEntry, payload: Record<string, unknown>): string {
+  const ref = (payload.ref as string | undefined) ?? `ERP-REF-${randomUUID()}`;
+  db.prepare('UPDATE sync_outbox SET payload = ? WHERE id = ?').run(JSON.stringify({ ...payload, inflight: true, ref }), entry.id);
+  return ref;
 }
 
 /** Ist dieser SevDesk-Datensatz noch keinem lokalen Datensatz zugeordnet? */
@@ -77,24 +77,26 @@ function linkArticle(db: DB, localId: number, part: SevdeskPart, partNumber: str
 }
 
 /**
- * Findet beim Pull einen lokalen, noch unverknüpften Datensatz, dessen Anlage in SevDesk
- * unbestätigt ist (inflight) und zum gefundenen SevDesk-Datensatz passt. So entsteht kein
- * lokales Duplikat, wenn der Pull vor dem Wiederholungsversuch läuft.
+ * Findet beim Pull die unbestätigte Anlage (inflight), zu der ein SevDesk-Datensatz anhand
+ * seiner eindeutigen Referenz gehört. So entsteht kein lokales Duplikat, wenn der Pull vor
+ * dem Wiederholungsversuch läuft. Ohne passende Referenz wird nichts zugeordnet.
  */
 function findInflightCreate(
   db: DB,
   type: 'create_supplier' | 'create_article',
-  matches: (localId: number) => boolean,
+  ref: string | null | undefined,
 ): { entryId: number; localId: number } | undefined {
-  const rows = db
-    .prepare(`SELECT id, payload FROM sync_outbox WHERE type = ? AND status != 'done' AND json_extract(payload, '$.inflight') = 1`)
-    .all(type) as { id: number; payload: string }[];
-  for (const r of rows) {
-    const p = JSON.parse(r.payload);
-    const localId = type === 'create_supplier' ? p.supplierId : p.articleId;
-    if (matches(localId)) return { entryId: r.id, localId };
-  }
-  return undefined;
+  if (!ref || !ref.startsWith('ERP-REF-')) return undefined;
+  const row = db
+    .prepare(`SELECT id, payload FROM sync_outbox WHERE type = ? AND status != 'done' AND json_extract(payload, '$.ref') = ?`)
+    .get(type, ref) as { id: number; payload: string } | undefined;
+  if (!row) return undefined;
+  const p = JSON.parse(row.payload);
+  const localId: number = type === 'create_supplier' ? p.supplierId : p.articleId;
+  const table = type === 'create_supplier' ? 'suppliers' : 'articles';
+  const local = db.prepare(`SELECT sevdesk_id FROM ${table} WHERE id = ?`).get(localId) as { sevdesk_id: string | null } | undefined;
+  if (!local || local.sevdesk_id) return undefined;
+  return { entryId: row.id, localId };
 }
 
 export interface PullResult {
@@ -129,28 +131,18 @@ export async function pullFromSevdesk(db: DB, client: SevdeskClient): Promise<Pu
       const name = contactDisplayName(c);
       const existing = findSupplier.get(String(c.id)) as { id: number } | undefined;
       if (existing) {
-        db.prepare(`UPDATE suppliers SET name = ?, customer_number = ?, updated_at = datetime('now') WHERE id = ?`).run(
-          name,
-          c.customerNumber ?? null,
-          existing.id,
-        );
+        // customer_number ist lokal „unsere Kundennr. beim Lieferanten“ und wird nicht überschrieben.
+        db.prepare(`UPDATE suppliers SET name = ?, updated_at = datetime('now') WHERE id = ?`).run(name, existing.id);
         result.suppliers.updated++;
       } else {
-        const pending = findInflightCreate(db, 'create_supplier', (id) => {
-          const local = db.prepare('SELECT name, sevdesk_id FROM suppliers WHERE id = ?').get(id) as { name: string; sevdesk_id: string | null } | undefined;
-          return Boolean(local && !local.sevdesk_id && sameName(local.name, name));
-        });
+        const pending = findInflightCreate(db, 'create_supplier', c.description);
         if (pending) {
           linkSupplier(db, pending.localId, String(c.id));
           markDone(db, pending.entryId);
           result.suppliers.updated++;
           continue;
         }
-        db.prepare('INSERT INTO suppliers (sevdesk_id, name, customer_number) VALUES (?, ?, ?)').run(
-          String(c.id),
-          name,
-          c.customerNumber ?? null,
-        );
+        db.prepare('INSERT INTO suppliers (sevdesk_id, name) VALUES (?, ?)').run(String(c.id), name);
         result.suppliers.created++;
       }
     }
@@ -184,13 +176,10 @@ export async function pullFromSevdesk(db: DB, client: SevdeskClient): Promise<Pu
         ).run({ ...fields, stock: round(sevStock + d, 4), id: existing.id });
         result.articles.updated++;
       } else {
-        const pending = findInflightCreate(db, 'create_article', (id) => {
-          const local = db.prepare('SELECT part_number, sevdesk_id FROM articles WHERE id = ?').get(id) as { part_number: string | null; sevdesk_id: string | null } | undefined;
-          return Boolean(local && !local.sevdesk_id && p.partNumber && (local.part_number || `ERP-${id}`) === p.partNumber);
-        });
+        const pending = findInflightCreate(db, 'create_article', p.internalComment);
         if (pending) {
           // Bestand nicht übernehmen: lokale Bewegungen folgen als eigene Deltas.
-          linkArticle(db, pending.localId, p, p.partNumber!);
+          linkArticle(db, pending.localId, p, p.partNumber ?? `ERP-${pending.localId}`);
           markDone(db, pending.entryId);
           result.articles.updated++;
           continue;
@@ -262,13 +251,14 @@ async function processEntry(
     case 'create_supplier': {
       const s = getSupplier(db, payload.supplierId);
       if (s.sevdesk_id) return;
-      // Ein früherer Versuch hat evtl. angelegt, aber keine Antwort erhalten → erst suchen.
-      if (payload.inflight) {
-        const existing = (await client.listSuppliers()).find((c) => isUnlinkedMatch(db, 'suppliers', c.id) && sameName(contactDisplayName(c), s.name));
+      // Ein früherer Versuch hat evtl. angelegt, aber keine Antwort erhalten → erst anhand der
+      // eindeutigen Referenz suchen (nicht anhand des Namens, der mehrdeutig sein kann).
+      if (payload.inflight && payload.ref) {
+        const existing = (await client.listSuppliers()).find((c) => c.description === payload.ref && isUnlinkedMatch(db, 'suppliers', c.id));
         if (existing) return linkSupplier(db, s.id, String(existing.id));
       }
-      markInflight(db, entry, payload);
-      const created = await client.createSupplier({ name: s.name, customerNumber: s.customer_number ?? undefined });
+      const ref = markInflight(db, entry, payload);
+      const created = await client.createSupplier({ name: s.name, ref });
       linkSupplier(db, s.id, String(created.id));
       return;
     }
@@ -276,11 +266,11 @@ async function processEntry(
       const a = getArticle(db, payload.articleId);
       if (a.sevdesk_id) return;
       const partNumber = a.part_number || `ERP-${a.id}`;
-      if (payload.inflight) {
-        const existing = (await client.listParts()).find((p) => isUnlinkedMatch(db, 'articles', p.id) && p.partNumber === partNumber);
+      if (payload.inflight && payload.ref) {
+        const existing = (await client.listParts()).find((p) => p.internalComment === payload.ref && isUnlinkedMatch(db, 'articles', p.id));
         if (existing) return linkArticle(db, a.id, existing, partNumber);
       }
-      markInflight(db, entry, payload);
+      const ref = markInflight(db, entry, payload);
       // Bestand startet in SevDesk bei 0; Bewegungen folgen als eigene Aufträge.
       const created = await client.createPart({
         name: a.name,
@@ -289,6 +279,7 @@ async function processEntry(
         taxRate: a.tax_rate,
         pricePurchase: a.purchase_price,
         priceNet: a.sale_price_net ?? undefined,
+        ref,
       });
       linkArticle(db, a.id, created, partNumber);
       return;
