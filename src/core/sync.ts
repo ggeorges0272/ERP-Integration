@@ -1,0 +1,220 @@
+import { DB, getSetting, logEvent, setSetting } from './db';
+import { Article, getArticle, getSupplier } from './masterdata';
+import { dueEntries, markDone, markFailedAttempt, OutboxEntry } from './outbox';
+import { getInvoice } from './purchasing';
+import {
+  contactDisplayName,
+  round,
+  SevdeskClient,
+  SevdeskError,
+  toBool,
+  toNumber,
+} from './sevdesk/client';
+import { readFileSync } from 'node:fs';
+import { basename } from 'node:path';
+
+export interface PullResult {
+  suppliers: { created: number; updated: number };
+  articles: { created: number; updated: number };
+}
+
+export interface PushResult {
+  processed: number;
+  failed: number;
+  deferred: number;
+}
+
+/** Ein Auftrag kann noch nicht ausgeführt werden, weil ein anderer zuerst laufen muss. */
+class DeferError extends Error {}
+
+/** Holt Lieferanten und Artikel aus SevDesk und gleicht die lokale Datenbank ab. */
+export async function pullFromSevdesk(db: DB, client: SevdeskClient): Promise<PullResult> {
+  const [contacts, parts] = await Promise.all([client.listSuppliers(), client.listParts()]);
+  const result: PullResult = { suppliers: { created: 0, updated: 0 }, articles: { created: 0, updated: 0 } };
+
+  db.transaction(() => {
+    const findSupplier = db.prepare('SELECT id FROM suppliers WHERE sevdesk_id = ?');
+    for (const c of contacts) {
+      const name = contactDisplayName(c);
+      const existing = findSupplier.get(String(c.id)) as { id: number } | undefined;
+      if (existing) {
+        db.prepare(`UPDATE suppliers SET name = ?, customer_number = ?, updated_at = datetime('now') WHERE id = ?`).run(
+          name,
+          c.customerNumber ?? null,
+          existing.id,
+        );
+        result.suppliers.updated++;
+      } else {
+        db.prepare('INSERT INTO suppliers (sevdesk_id, name, customer_number) VALUES (?, ?, ?)').run(
+          String(c.id),
+          name,
+          c.customerNumber ?? null,
+        );
+        result.suppliers.created++;
+      }
+    }
+
+    const findArticle = db.prepare('SELECT id FROM articles WHERE sevdesk_id = ?');
+    const pendingDelta = db.prepare(
+      'SELECT COALESCE(SUM(quantity), 0) AS d FROM stock_movements WHERE article_id = ? AND synced = 0',
+    );
+    for (const p of parts) {
+      const sevStock = toNumber(p.stock);
+      const fields = {
+        name: p.name,
+        part_number: p.partNumber ?? null,
+        unit_id: p.unity?.id ? String(p.unity.id) : null,
+        category_id: p.category?.id ? String(p.category.id) : null,
+        sev_client_id: p.sevClient?.id ? String(p.sevClient.id) : null,
+        purchase_price: toNumber(p.pricePurchase),
+        sale_price_net: p.priceNet == null ? null : toNumber(p.priceNet),
+        tax_rate: p.taxRate == null ? 19 : toNumber(p.taxRate),
+        stock_enabled: p.stockEnabled == null ? 1 : toBool(p.stockEnabled) ? 1 : 0,
+      };
+      const existing = findArticle.get(String(p.id)) as { id: number } | undefined;
+      if (existing) {
+        // SevDesk-Bestand + eigene, noch nicht übertragene Bewegungen.
+        const { d } = pendingDelta.get(existing.id) as { d: number };
+        db.prepare(
+          `UPDATE articles SET name = @name, part_number = @part_number, unit_id = @unit_id, category_id = @category_id,
+             sev_client_id = @sev_client_id, purchase_price = @purchase_price, sale_price_net = @sale_price_net,
+             tax_rate = @tax_rate, stock_enabled = @stock_enabled, stock = @stock, updated_at = datetime('now')
+           WHERE id = @id`,
+        ).run({ ...fields, stock: round(sevStock + d, 4), id: existing.id });
+        result.articles.updated++;
+      } else {
+        db.prepare(
+          `INSERT INTO articles (sevdesk_id, name, part_number, unit_id, category_id, sev_client_id, purchase_price,
+             sale_price_net, tax_rate, stock_enabled, stock)
+           VALUES (@sevdesk_id, @name, @part_number, @unit_id, @category_id, @sev_client_id, @purchase_price,
+             @sale_price_net, @tax_rate, @stock_enabled, @stock)`,
+        ).run({ ...fields, sevdesk_id: String(p.id), stock: sevStock });
+        result.articles.created++;
+      }
+    }
+    setSetting(db, 'last_pull_at', new Date().toISOString());
+    logEvent(db, 'sync.pull', 'Abgleich mit SevDesk', result);
+  })();
+  return result;
+}
+
+/** Arbeitet die fälligen Aufträge der Outbox der Reihe nach ab. */
+export async function pushToSevdesk(db: DB, client: SevdeskClient, now = new Date()): Promise<PushResult> {
+  const result: PushResult = { processed: 0, failed: 0, deferred: 0 };
+  let bookkeepingVersion: '1.0' | '2.0' | undefined;
+  const version = async () => (bookkeepingVersion ??= await client.getBookkeepingVersion());
+
+  for (const entry of dueEntries(db, now)) {
+    try {
+      await processEntry(db, client, entry, version);
+      markDone(db, entry.id);
+      result.processed++;
+    } catch (err) {
+      if (err instanceof DeferError) {
+        markFailedAttempt(db, entry.id, err.message, true, now);
+        result.deferred++;
+        continue;
+      }
+      const retryable = err instanceof SevdeskError ? err.retryable : false;
+      markFailedAttempt(db, entry.id, (err as Error).message, retryable, now);
+      if (entry.type === 'supplier_invoice') {
+        const { invoiceId } = JSON.parse(entry.payload);
+        db.prepare(`UPDATE supplier_invoices SET status = ?, error = ? WHERE id = ?`).run(
+          retryable ? 'pending' : 'failed',
+          (err as Error).message,
+          invoiceId,
+        );
+      }
+      result.failed++;
+    }
+  }
+  if (result.processed || result.failed) logEvent(db, 'sync.push', 'Übertragung an SevDesk', result);
+  return result;
+}
+
+async function processEntry(
+  db: DB,
+  client: SevdeskClient,
+  entry: OutboxEntry,
+  version: () => Promise<'1.0' | '2.0'>,
+): Promise<void> {
+  const payload = JSON.parse(entry.payload);
+  switch (entry.type) {
+    case 'create_supplier': {
+      const s = getSupplier(db, payload.supplierId);
+      if (s.sevdesk_id) return;
+      const created = await client.createSupplier({ name: s.name, customerNumber: s.customer_number ?? undefined });
+      db.prepare('UPDATE suppliers SET sevdesk_id = ? WHERE id = ?').run(String(created.id), s.id);
+      return;
+    }
+    case 'create_article': {
+      const a = getArticle(db, payload.articleId);
+      if (a.sevdesk_id) return;
+      // Bestand startet in SevDesk bei 0; Bewegungen folgen als eigene Aufträge.
+      const created = await client.createPart({
+        name: a.name,
+        partNumber: a.part_number || `ERP-${a.id}`,
+        stock: 0,
+        taxRate: a.tax_rate,
+        pricePurchase: a.purchase_price,
+        priceNet: a.sale_price_net ?? undefined,
+      });
+      db.prepare(
+        'UPDATE articles SET sevdesk_id = ?, unit_id = ?, category_id = ?, sev_client_id = ?, part_number = COALESCE(part_number, ?) WHERE id = ?',
+      ).run(
+        String(created.id),
+        created.unity?.id ? String(created.unity.id) : null,
+        created.category?.id ? String(created.category.id) : null,
+        created.sevClient?.id ? String(created.sevClient.id) : null,
+        created.partNumber ?? `ERP-${a.id}`,
+        a.id,
+      );
+      return;
+    }
+    case 'stock_delta': {
+      const a: Article = getArticle(db, payload.articleId);
+      if (!a.sevdesk_id) throw new DeferError(`Artikel „${a.name}“ ist noch nicht in SevDesk angelegt`);
+      await client.adjustPartStock(a.sevdesk_id, payload.delta);
+      const ids: number[] = payload.movementIds ?? [];
+      if (ids.length) {
+        db.prepare(`UPDATE stock_movements SET synced = 1 WHERE id IN (${ids.map(() => '?').join(',')})`).run(...ids);
+      }
+      return;
+    }
+    case 'supplier_invoice': {
+      const inv = getInvoice(db, payload.invoiceId);
+      if (inv.sevdesk_voucher_id) return;
+      const supplier = getSupplier(db, inv.supplier_id);
+      if (!supplier.sevdesk_id) throw new DeferError(`Lieferant „${supplier.name}“ ist noch nicht in SevDesk angelegt`);
+      const accountId = getSetting(db, 'voucher_account_id');
+      if (!accountId) {
+        throw new Error('Kein Buchungskonto für Lieferantenrechnungen in den Einstellungen hinterlegt');
+      }
+      let filename: string | undefined;
+      if (inv.file_path) {
+        const data = readFileSync(inv.file_path);
+        filename = await client.uploadVoucherFile(basename(inv.file_path), new Uint8Array(data));
+      }
+      const breakdown: { taxRate: number; net: number }[] = JSON.parse(inv.tax_breakdown);
+      const voucherId = await client.createExpenseVoucher({
+        supplierId: supplier.sevdesk_id,
+        supplierName: supplier.name,
+        invoiceNumber: inv.invoice_number,
+        invoiceDate: inv.invoice_date,
+        dueDate: inv.due_date ?? undefined,
+        positions: breakdown.map((b) => ({ taxRate: b.taxRate, sumNet: b.net, comment: `Rechnung ${inv.invoice_number}` })),
+        accountId,
+        taxRuleId: getSetting(db, 'voucher_tax_rule_id') ?? undefined,
+        bookkeepingVersion: await version(),
+        filename,
+      });
+      db.prepare(`UPDATE supplier_invoices SET sevdesk_voucher_id = ?, status = 'transferred', error = NULL WHERE id = ?`).run(
+        voucherId,
+        inv.id,
+      );
+      return;
+    }
+    default:
+      throw new Error(`Unbekannter Auftragstyp ${(entry as OutboxEntry).type}`);
+  }
+}

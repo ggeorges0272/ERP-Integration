@@ -1,0 +1,156 @@
+import { describe, expect, it, beforeEach } from 'vitest';
+import { openDatabase, DB, setSetting } from '../src/core/db';
+import { createArticle, createSupplier, getArticle, getSupplier, listArticles, listSuppliers } from '../src/core/masterdata';
+import { createOrder, getInvoice, placeOrder, receiveGoods, recordSupplierInvoice } from '../src/core/purchasing';
+import { outboxSummary, retryFailed } from '../src/core/outbox';
+import { pullFromSevdesk, pushToSevdesk } from '../src/core/sync';
+import { buildVoucherBody, SevdeskClient } from '../src/core/sevdesk/client';
+import { FakeSevdesk } from './fakeSevdesk';
+
+let db: DB;
+let fake: FakeSevdesk;
+let client: SevdeskClient;
+
+beforeEach(() => {
+  db = openDatabase(':memory:');
+  fake = new FakeSevdesk();
+  client = new SevdeskClient({ token: 'test-token', baseUrl: 'https://fake.local/api/v1', fetch: fake.fetch });
+});
+
+const later = () => new Date(Date.now() + 2 * 3600_000);
+
+describe('Abgleich aus SevDesk (Pull)', () => {
+  it('übernimmt Lieferanten und Artikel und aktualisiert sie später', async () => {
+    fake.contacts.push({ id: '1', name: 'Lieferant A', customerNumber: 'K-1', category: { id: '2' } });
+    fake.contacts.push({ id: '2', name: 'Kunde B', category: { id: '3' } });
+    fake.addPart({ id: '50', name: 'Schraube', partNumber: 'S-1', stock: '100', pricePurchase: '0.10' });
+
+    const r = await pullFromSevdesk(db, client);
+    expect(r).toEqual({ suppliers: { created: 1, updated: 0 }, articles: { created: 1, updated: 0 } });
+    expect(listSuppliers(db).map((s) => s.name)).toEqual(['Lieferant A']);
+    expect(listArticles(db)[0]).toMatchObject({ sevdesk_id: '50', stock: 100, purchase_price: 0.1, sev_client_id: '42' });
+
+    fake.parts[0].name = 'Schraube M4';
+    const r2 = await pullFromSevdesk(db, client);
+    expect(r2.articles).toEqual({ created: 0, updated: 1 });
+    expect(listArticles(db)[0].name).toBe('Schraube M4');
+  });
+
+  it('lädt mehrere Seiten', async () => {
+    for (let i = 0; i < 230; i++) fake.addPart({ id: String(i + 1), name: `Teil ${i}` });
+    await pullFromSevdesk(db, client);
+    expect(listArticles(db)).toHaveLength(230);
+  });
+
+  it('rechnet noch nicht übertragene Bewegungen auf den SevDesk-Bestand', async () => {
+    fake.contacts.push({ id: '1', name: 'L', category: { id: '2' } });
+    fake.addPart({ id: '50', name: 'Schraube', stock: '100' });
+    await pullFromSevdesk(db, client);
+    const s = listSuppliers(db)[0];
+    const a = listArticles(db)[0];
+    const o = createOrder(db, { supplier_id: s.id, lines: [{ article_id: a.id, quantity: 20 }] });
+    placeOrder(db, o.id);
+    receiveGoods(db, { order_id: o.id, lines: [{ order_line_id: o.lines[0].id, quantity: 20 }] });
+    fake.parts[0].stock = '95'; // in SevDesk wurden inzwischen 5 Stück verkauft
+    await pullFromSevdesk(db, client);
+    expect(getArticle(db, a.id).stock).toBe(115);
+  });
+});
+
+describe('Übertragung nach SevDesk (Push)', () => {
+  it('legt neue Lieferanten und Artikel an und überträgt Bestand als Delta', async () => {
+    const s = createSupplier(db, { name: 'Neu GmbH' });
+    const a = createArticle(db, { name: 'Neuteil', purchase_price: 3, tax_rate: 19 });
+    const o = createOrder(db, { supplier_id: s.id, lines: [{ article_id: a.id, quantity: 7 }] });
+    placeOrder(db, o.id);
+    receiveGoods(db, { order_id: o.id, lines: [{ order_line_id: o.lines[0].id, quantity: 7 }] });
+
+    const r = await pushToSevdesk(db, client);
+    expect(r).toEqual({ processed: 3, failed: 0, deferred: 0 });
+    expect(getSupplier(db, s.id).sevdesk_id).toBeTruthy();
+    const part = fake.parts.find((p) => p.id === getArticle(db, a.id).sevdesk_id);
+    expect(part.stock).toBe('7');
+    expect(part.partNumber).toBe(`ERP-${a.id}`);
+
+    // Verkauf in SevDesk, dann weiterer Wareneingang → Delta statt Überschreiben
+    part.stock = '2';
+    const o2 = createOrder(db, { supplier_id: s.id, lines: [{ article_id: a.id, quantity: 10 }] });
+    placeOrder(db, o2.id);
+    receiveGoods(db, { order_id: o2.id, lines: [{ order_line_id: o2.lines[0].id, quantity: 10 }] });
+    await pushToSevdesk(db, client);
+    expect(part.stock).toBe('12');
+    expect(outboxSummary(db).pending).toBe(0);
+    const unsynced = db.prepare('SELECT COUNT(*) c FROM stock_movements WHERE synced = 0').get() as { c: number };
+    expect(unsynced.c).toBe(0);
+  });
+
+  it('überträgt Lieferantenrechnung als Ausgabebeleg', async () => {
+    fake.contacts.push({ id: '1', name: 'L', category: { id: '2' } });
+    fake.addPart({ id: '50', name: 'Schraube', stock: '0', taxRate: '19', pricePurchase: '2' });
+    await pullFromSevdesk(db, client);
+    setSetting(db, 'voucher_account_id', '5400');
+    const s = listSuppliers(db)[0];
+    const a = listArticles(db)[0];
+    const o = createOrder(db, { supplier_id: s.id, lines: [{ article_id: a.id, quantity: 50 }] });
+    placeOrder(db, o.id);
+    const inv = recordSupplierInvoice(db, { order_id: o.id, invoice_number: 'RE-77', invoice_date: '2026-11-20', due_date: '2026-12-04' });
+
+    await pushToSevdesk(db, client);
+    expect(getInvoice(db, inv.id)).toMatchObject({ status: 'transferred', sevdesk_voucher_id: expect.any(String) });
+    const v = fake.vouchers[0];
+    expect(v.voucher).toMatchObject({
+      creditDebit: 'C',
+      voucherType: 'VOU',
+      status: 100,
+      voucherDate: '20.11.2026',
+      paymentDeadline: '04.12.2026',
+      description: 'RE-77',
+      supplier: { id: 1, objectName: 'Contact' },
+      taxRule: { id: 9, objectName: 'TaxRule' },
+    });
+    expect(v.voucherPosSave).toEqual([
+      expect.objectContaining({ taxRate: 19, net: true, sumNet: 100, accountDatev: { id: 5400, objectName: 'AccountDatev' } }),
+    ]);
+  });
+
+  it('nutzt accountingType in Buchhaltung 1.0', () => {
+    const body = buildVoucherBody({
+      supplierName: 'L', invoiceNumber: 'R', invoiceDate: '2026-01-02', positions: [{ taxRate: 7, sumNet: 10 }],
+      accountId: '12', bookkeepingVersion: '1.0',
+    }) as any;
+    expect(body.voucher.taxType).toBe('default');
+    expect(body.voucherPosSave[0].accountingType).toEqual({ id: 12, objectName: 'AccountingType' });
+  });
+
+  it('wartet bei Serverfehlern und versucht es später erneut', async () => {
+    createSupplier(db, { name: 'X' });
+    fake.failWith = 503;
+    const r = await pushToSevdesk(db, client);
+    expect(r.failed).toBe(1);
+    const e = outboxSummary(db).entries[0];
+    expect(e).toMatchObject({ status: 'pending', attempts: 1 });
+    expect((await pushToSevdesk(db, client)).processed).toBe(0); // noch nicht fällig
+    fake.failWith = undefined;
+    expect((await pushToSevdesk(db, client, later())).processed).toBe(1);
+  });
+
+  it('markiert dauerhafte Fehler und erlaubt erneuten Versuch', async () => {
+    fake.contacts.push({ id: '1', name: 'L', category: { id: '2' } });
+    await pullFromSevdesk(db, client);
+    const inv = recordSupplierInvoice(db, {
+      supplier_id: listSuppliers(db)[0].id, invoice_number: 'R', invoice_date: '2026-11-01', positions: [{ taxRate: 19, net: 10 }],
+    });
+    await pushToSevdesk(db, client); // kein Buchungskonto hinterlegt
+    expect(getInvoice(db, inv.id).status).toBe('failed');
+    expect(outboxSummary(db).failed).toBe(1);
+    setSetting(db, 'voucher_account_id', '1');
+    expect(retryFailed(db)).toBe(1);
+    await pushToSevdesk(db, client);
+    expect(getInvoice(db, inv.id).status).toBe('transferred');
+  });
+
+  it('meldet falschen Token verständlich', async () => {
+    const bad = new SevdeskClient({ token: 'falsch', baseUrl: 'https://fake.local/api/v1', fetch: fake.fetch });
+    await expect(bad.getBookkeepingVersion()).rejects.toThrow(/401.*Authentication required/);
+  });
+});

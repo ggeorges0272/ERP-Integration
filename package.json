@@ -1,0 +1,70 @@
+{
+  "name": "sevdesk-erp",
+  "productName": "SevDesk ERP",
+  "version": "0.1.0",
+  "description": "Lokale ERP-Erweiterung für SevDesk: Einkauf, Wareneingang, Lager",
+  "main": "dist/main/main.js",
+  "private": true,
+  "license": "UNLICENSED",
+  "scripts": {
+    "build": "tsc -p tsconfig.json && node scripts/copy-assets.mjs",
+    "start": "npm run build && electron-rebuild -w better-sqlite3 -o better-sqlite3 && electron .",
+    "test": "vitest run",
+    "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.renderer.json --noEmit",
+    "license:keys": "node scripts/license-tool.mjs keys",
+    "license:issue": "node scripts/license-tool.mjs issue",
+    "dist": "npm run build && electron-builder",
+    "pretest": "node scripts/ensure-native.mjs"
+  },
+  "dependencies": {
+    "better-sqlite3": "^13.2.0",
+    "pdfkit": "^0.21.0"
+  },
+  "devDependencies": {
+    "@types/better-sqlite3": "^9.6.0",
+    "@types/node": "^26.6.11",
+    "@types/pdfkit": "^0.17.7",
+    "electron": "^45.5.0",
+    "electron-builder": "^26.18.0",
+    "typescript": "^7.0.2",
+    "vitest": "^5.1.2"
+  },
+  "build": {
+    "appId": "de.sevdesk-erp.app",
+    "productName": "SevDesk ERP",
+    "directories": {
+      "output": "release"
+    },
+    "files": [
+      "dist/**/*",
+      "package.json"
+    ],
+    "asarUnpack": [
+      "node_modules/better-sqlite3/**"
+    ],
+    "win": {
+      "target": [
+        "nsis"
+      ]
+    },
+    "mac": {
+      "target": [
+        "dmg"
+      ],
+      "category": "public.app-category.business"
+    },
+    "linux": {
+      "target": [
+        "AppImage"
+      ],
+      "category": "Office"
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true
+    }
+  },
+  "engines": {
+    "node": ">=22"
+  }
+}

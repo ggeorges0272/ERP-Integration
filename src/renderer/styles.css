@@ -1,0 +1,50 @@
+:root {
+  --bg: #f6f7f9; --panel: #fff; --text: #1d2330; --muted: #677085; --line: #e2e5ea;
+  --accent: #1f6feb; --accent-text: #fff; --danger: #c62828; --ok: #2e7d32; --warn: #b26a00;
+}
+@media (prefers-color-scheme: dark) {
+  :root { --bg: #15181e; --panel: #1d2129; --text: #e6e9ef; --muted: #98a1b3; --line: #2c323d;
+    --accent: #4c8dff; --danger: #ef5350; --ok: #66bb6a; --warn: #ffb74d; }
+}
+* { box-sizing: border-box; }
+body { margin: 0; display: flex; height: 100vh; font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif;
+  background: var(--bg); color: var(--text); }
+.sidebar { width: 220px; background: var(--panel); border-right: 1px solid var(--line); display: flex; flex-direction: column; }
+.brand { font-weight: 700; font-size: 17px; padding: 18px 18px 12px; }
+nav a { display: block; padding: 8px 18px; color: var(--text); text-decoration: none; border-left: 3px solid transparent; cursor: pointer; }
+nav a:hover { background: var(--bg); }
+nav a.active { border-left-color: var(--accent); background: var(--bg); font-weight: 600; }
+.sidebar-foot { margin-top: auto; padding: 14px 18px; display: flex; flex-direction: column; gap: 8px; border-top: 1px solid var(--line); }
+main { flex: 1; overflow: auto; padding: 24px 32px; }
+h1 { font-size: 22px; margin: 0 0 16px; } h2 { font-size: 16px; margin: 24px 0 10px; }
+.toolbar { display: flex; gap: 8px; align-items: center; margin-bottom: 14px; flex-wrap: wrap; }
+.toolbar .spacer { flex: 1; }
+.card { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 16px; margin-bottom: 16px; }
+.grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 12px; }
+.stat .value { font-size: 26px; font-weight: 700; } .stat .label { color: var(--muted); }
+table { width: 100%; border-collapse: collapse; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; overflow: hidden; }
+th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--line); vertical-align: middle; }
+th { font-size: 12px; text-transform: uppercase; letter-spacing: .03em; color: var(--muted); background: var(--bg); }
+tr.clickable { cursor: pointer; } tr.clickable:hover td { background: var(--bg); }
+td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
+button { font: inherit; padding: 7px 14px; border-radius: 6px; border: 1px solid var(--accent); background: var(--accent); color: var(--accent-text); cursor: pointer; }
+button.secondary { background: transparent; color: var(--accent); }
+button.danger { background: transparent; color: var(--danger); border-color: var(--danger); }
+button:disabled { opacity: .5; cursor: default; }
+.small-btn { padding: 5px 10px; font-size: 13px; }
+input, select, textarea { font: inherit; padding: 6px 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--panel); color: var(--text); width: 100%; }
+textarea { min-height: 60px; }
+label { display: flex; flex-direction: column; gap: 4px; font-size: 13px; color: var(--muted); }
+.form { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; }
+.badge { display: inline-block; padding: 2px 8px; border-radius: 10px; font-size: 12px; background: var(--bg); border: 1px solid var(--line); }
+.badge.draft { color: var(--muted); } .badge.ordered { color: var(--accent); } .badge.partially_received { color: var(--warn); }
+.badge.received, .badge.transferred, .badge.done { color: var(--ok); } .badge.cancelled, .badge.failed { color: var(--danger); }
+.badge.pending { color: var(--warn); }
+.muted { color: var(--muted); } .small { font-size: 12px; } .error { color: var(--danger); }
+.lines td input { min-width: 70px; }
+.toast { position: fixed; bottom: 20px; right: 20px; background: var(--text); color: var(--bg); padding: 10px 16px; border-radius: 6px; max-width: 420px; }
+.toast.error { background: var(--danger); color: #fff; }
+.hidden { display: none; }
+.totals { margin-left: auto; width: 320px; } .totals td { border: none; padding: 3px 10px; }
+.mt { margin-top: 12px; } .mt0 { margin-top: 0; } .m0 { margin: 0; }
+input.w70 { width: 70px; } input.w90 { width: 90px; } input.w110 { width: 110px; } .w170 { width: 170px; }

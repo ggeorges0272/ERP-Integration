@@ -1,0 +1,164 @@
+import { describe, expect, it, beforeEach } from 'vitest';
+import { openDatabase, DB } from '../src/core/db';
+import { createArticle, createSupplier, getArticle } from '../src/core/masterdata';
+import {
+  adjustStock,
+  cancelOrder,
+  computeTotals,
+  createOrder,
+  getOrder,
+  placeOrder,
+  receiveGoods,
+  recordSupplierInvoice,
+  updateOrder,
+} from '../src/core/purchasing';
+import { dueEntries } from '../src/core/outbox';
+import { renderOrderPdf } from '../src/core/pdf';
+
+let db: DB;
+beforeEach(() => {
+  db = openDatabase(':memory:');
+});
+
+function setup() {
+  const s = createSupplier(db, { name: 'Holz Müller GmbH', street: 'Weg 1', zip: '12345', city: 'Berlin' });
+  const a = createArticle(db, { name: 'Brett Eiche', part_number: 'BR-1', purchase_price: 12.5, tax_rate: 19 });
+  const b = createArticle(db, { name: 'Fachbuch', purchase_price: 40, tax_rate: 7 });
+  return { s, a, b };
+}
+
+describe('Bestellungen', () => {
+  it('legt eine Bestellung mit fortlaufender Nummer und Summen an', () => {
+    const { s, a, b } = setup();
+    const o1 = createOrder(db, { supplier_id: s.id, lines: [{ article_id: a.id, quantity: 10 }, { article_id: b.id, quantity: 1 }] });
+    const o2 = createOrder(db, { supplier_id: s.id, lines: [{ description: 'Frei', quantity: 1, unit_price_net: 5 }] });
+    const year = new Date().getFullYear();
+    expect(o1.number).toBe(`B-${year}-0001`);
+    expect(o2.number).toBe(`B-${year}-0002`);
+    expect(o1.lines[0]).toMatchObject({ description: 'Brett Eiche', unit_price_net: 12.5, tax_rate: 19 });
+    expect(o1.totals).toEqual({
+      net: 165,
+      tax: 26.55,
+      gross: 191.55,
+      byTaxRate: [
+        { taxRate: 19, net: 125, tax: 23.75 },
+        { taxRate: 7, net: 40, tax: 2.8 },
+      ],
+    });
+  });
+
+  it('prüft Eingaben', () => {
+    const { s } = setup();
+    expect(() => createOrder(db, { supplier_id: s.id, lines: [] })).toThrow(/mindestens eine Position/);
+    expect(() => createOrder(db, { supplier_id: s.id, lines: [{ description: 'x', quantity: 0 }] })).toThrow(/Menge/);
+    expect(() => createOrder(db, { supplier_id: 999, lines: [{ description: 'x', quantity: 1 }] })).toThrow(/Lieferant/);
+  });
+
+  it('erlaubt Bearbeiten nur im Entwurf', () => {
+    const { s, a } = setup();
+    const o = createOrder(db, { supplier_id: s.id, lines: [{ article_id: a.id, quantity: 1 }] });
+    updateOrder(db, o.id, { supplier_id: s.id, lines: [{ article_id: a.id, quantity: 3 }] });
+    expect(getOrder(db, o.id).lines[0].quantity).toBe(3);
+    placeOrder(db, o.id, '2026-11-29');
+    expect(getOrder(db, o.id)).toMatchObject({ status: 'ordered', order_date: '2026-11-29' });
+    expect(() => updateOrder(db, o.id, { supplier_id: s.id, lines: [{ article_id: a.id, quantity: 1 }] })).toThrow();
+  });
+});
+
+describe('Wareneingang', () => {
+  it('bucht Teil- und Restlieferung, erhöht Bestand und plant Sync ein', () => {
+    const { s, a, b } = setup();
+    const o = createOrder(db, { supplier_id: s.id, lines: [{ article_id: a.id, quantity: 10 }, { article_id: b.id, quantity: 2 }] });
+    expect(() => receiveGoods(db, { order_id: o.id, lines: [{ order_line_id: o.lines[0].id, quantity: 1 }] })).toThrow(
+      /ausgelöste/,
+    );
+    placeOrder(db, o.id);
+
+    let r = receiveGoods(db, { order_id: o.id, lines: [{ order_line_id: o.lines[0].id, quantity: 4 }] });
+    expect(r.status).toBe('partially_received');
+    expect(getArticle(db, a.id).stock).toBe(4);
+
+    r = receiveGoods(db, {
+      order_id: o.id,
+      lines: [
+        { order_line_id: o.lines[0].id, quantity: 6 },
+        { order_line_id: o.lines[1].id, quantity: 2 },
+      ],
+    });
+    expect(r.status).toBe('received');
+    expect(getArticle(db, a.id).stock).toBe(10);
+    expect(getArticle(db, b.id).stock).toBe(2);
+    expect(r.receipts).toHaveLength(2);
+
+    const deltas = dueEntries(db).filter((e) => e.type === 'stock_delta').map((e) => JSON.parse(e.payload));
+    expect(deltas.map((d) => [d.articleId, d.delta])).toEqual([
+      [a.id, 4],
+      [a.id, 6],
+      [b.id, 2],
+    ]);
+    expect(() => receiveGoods(db, { order_id: o.id, lines: [{ order_line_id: o.lines[0].id, quantity: 1 }] })).toThrow();
+  });
+
+  it('lehnt fremde Positionen und Stornierung nach Wareneingang ab', () => {
+    const { s, a } = setup();
+    const o = createOrder(db, { supplier_id: s.id, lines: [{ article_id: a.id, quantity: 2 }] });
+    placeOrder(db, o.id);
+    expect(() => receiveGoods(db, { order_id: o.id, lines: [{ order_line_id: 9999, quantity: 1 }] })).toThrow(/gehört nicht/);
+    receiveGoods(db, { order_id: o.id, lines: [{ order_line_id: o.lines[0].id, quantity: 1 }] });
+    expect(() => cancelOrder(db, o.id)).toThrow(/ohne Wareneingang/);
+  });
+
+  it('korrigiert Bestand manuell', () => {
+    const { a } = setup();
+    adjustStock(db, a.id, -2, 'Bruch');
+    expect(getArticle(db, a.id).stock).toBe(-2);
+    expect(() => adjustStock(db, a.id, 0, 'x')).toThrow();
+  });
+});
+
+describe('Lieferantenrechnung', () => {
+  it('übernimmt Beträge aus der Bestellung und verhindert Doppelerfassung', () => {
+    const { s, a, b } = setup();
+    const o = createOrder(db, { supplier_id: s.id, lines: [{ article_id: a.id, quantity: 10 }, { article_id: b.id, quantity: 1 }] });
+    expect(() => recordSupplierInvoice(db, { order_id: o.id, invoice_number: 'R1', invoice_date: '2026-11-29' })).toThrow(
+      /Entwürfen/,
+    );
+    placeOrder(db, o.id);
+    const inv = recordSupplierInvoice(db, { order_id: o.id, invoice_number: 'R1', invoice_date: '2026-11-29' });
+    expect(inv).toMatchObject({ supplier_id: s.id, sum_net: 165, sum_tax: 26.55, sum_gross: 191.55, status: 'pending' });
+    expect(dueEntries(db).some((e) => e.type === 'supplier_invoice')).toBe(true);
+    expect(() => recordSupplierInvoice(db, { order_id: o.id, invoice_number: 'R1', invoice_date: '2026-11-29' })).toThrow(
+      /bereits erfasst/,
+    );
+  });
+
+  it('erfasst Rechnung ohne Bestellung mit eigenen Beträgen', () => {
+    const { s } = setup();
+    const inv = recordSupplierInvoice(db, {
+      supplier_id: s.id,
+      invoice_number: 'X-7',
+      invoice_date: '2026-11-01',
+      positions: [{ taxRate: 19, net: 100 }],
+    });
+    expect(inv.sum_gross).toBe(119);
+    expect(() =>
+      recordSupplierInvoice(db, { supplier_id: s.id, invoice_number: 'X-8', invoice_date: '01.11.2026', positions: [] }),
+    ).toThrow(/datum/);
+  });
+});
+
+describe('Summen', () => {
+  it('rundet kaufmännisch', () => {
+    expect(computeTotals([{ quantity: 3, unit_price_net: 0.335, tax_rate: 19 }]).net).toBe(1.01);
+  });
+});
+
+describe('PDF', () => {
+  it('erzeugt ein gültiges PDF', async () => {
+    const { s, a } = setup();
+    const o = createOrder(db, { supplier_id: s.id, notes: 'Bitte anliefern an Tor 2', lines: [{ article_id: a.id, quantity: 5 }] });
+    const pdf = await renderOrderPdf(getOrder(db, o.id), { name: 'Musterfirma GmbH', street: 'Str. 1', zipCity: '10115 Berlin' });
+    expect(pdf.subarray(0, 4).toString()).toBe('%PDF');
+    expect(pdf.length).toBeGreaterThan(1000);
+  });
+});

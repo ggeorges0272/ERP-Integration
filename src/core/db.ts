@@ -1,0 +1,179 @@
+import Database from 'better-sqlite3';
+
+export type DB = Database.Database;
+
+/**
+ * Schema-Migrationen. Jede Migration wird genau einmal ausgeführt; neue Migrationen
+ * immer hinten anhängen, bestehende nie ändern (Kundendatenbanken!).
+ */
+const MIGRATIONS: string[] = [
+  `
+  CREATE TABLE settings (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+  );
+
+  CREATE TABLE suppliers (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    sevdesk_id TEXT UNIQUE,
+    name TEXT NOT NULL,
+    customer_number TEXT,
+    email TEXT,
+    street TEXT,
+    zip TEXT,
+    city TEXT,
+    country TEXT,
+    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+    updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+  );
+
+  CREATE TABLE articles (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    sevdesk_id TEXT UNIQUE,
+    part_number TEXT,
+    name TEXT NOT NULL,
+    unit_id TEXT,
+    category_id TEXT,
+    sev_client_id TEXT,
+    purchase_price REAL NOT NULL DEFAULT 0,
+    sale_price_net REAL,
+    tax_rate REAL NOT NULL DEFAULT 19,
+    stock REAL NOT NULL DEFAULT 0,
+    stock_enabled INTEGER NOT NULL DEFAULT 1,
+    min_stock REAL,
+    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+    updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+  );
+
+  CREATE TABLE purchase_orders (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    number TEXT NOT NULL UNIQUE,
+    supplier_id INTEGER NOT NULL REFERENCES suppliers(id),
+    status TEXT NOT NULL DEFAULT 'draft',
+    order_date TEXT,
+    expected_date TEXT,
+    notes TEXT,
+    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+    updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+  );
+
+  CREATE TABLE purchase_order_lines (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    order_id INTEGER NOT NULL REFERENCES purchase_orders(id) ON DELETE CASCADE,
+    position INTEGER NOT NULL,
+    article_id INTEGER REFERENCES articles(id),
+    description TEXT NOT NULL,
+    quantity REAL NOT NULL,
+    unit_price_net REAL NOT NULL,
+    tax_rate REAL NOT NULL,
+    received_quantity REAL NOT NULL DEFAULT 0
+  );
+
+  CREATE TABLE goods_receipts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    order_id INTEGER NOT NULL REFERENCES purchase_orders(id),
+    receipt_date TEXT NOT NULL,
+    delivery_note TEXT,
+    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+  );
+
+  CREATE TABLE goods_receipt_lines (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    receipt_id INTEGER NOT NULL REFERENCES goods_receipts(id) ON DELETE CASCADE,
+    order_line_id INTEGER NOT NULL REFERENCES purchase_order_lines(id),
+    quantity REAL NOT NULL
+  );
+
+  CREATE TABLE stock_movements (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    article_id INTEGER NOT NULL REFERENCES articles(id),
+    quantity REAL NOT NULL,
+    reason TEXT NOT NULL,
+    reference_type TEXT,
+    reference_id INTEGER,
+    synced INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+  );
+
+  CREATE TABLE supplier_invoices (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    order_id INTEGER REFERENCES purchase_orders(id),
+    supplier_id INTEGER NOT NULL REFERENCES suppliers(id),
+    invoice_number TEXT NOT NULL,
+    invoice_date TEXT NOT NULL,
+    due_date TEXT,
+    sum_net REAL NOT NULL,
+    sum_tax REAL NOT NULL,
+    sum_gross REAL NOT NULL,
+    tax_breakdown TEXT NOT NULL,
+    file_path TEXT,
+    sevdesk_voucher_id TEXT,
+    status TEXT NOT NULL DEFAULT 'pending',
+    error TEXT,
+    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+  );
+
+  CREATE TABLE sync_outbox (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    type TEXT NOT NULL,
+    payload TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending',
+    attempts INTEGER NOT NULL DEFAULT 0,
+    last_error TEXT,
+    next_attempt_at TEXT NOT NULL DEFAULT (datetime('now')),
+    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+    done_at TEXT
+  );
+
+  CREATE TABLE event_log (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    type TEXT NOT NULL,
+    message TEXT NOT NULL,
+    data TEXT,
+    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+  );
+
+  CREATE INDEX idx_outbox_status ON sync_outbox(status, next_attempt_at);
+  CREATE INDEX idx_movements_article ON stock_movements(article_id, synced);
+  CREATE INDEX idx_lines_order ON purchase_order_lines(order_id);
+  `,
+];
+
+export function openDatabase(file: string): DB {
+  const db = new Database(file);
+  db.pragma('journal_mode = WAL');
+  db.pragma('foreign_keys = ON');
+  migrate(db);
+  return db;
+}
+
+export function migrate(db: DB): void {
+  const current = db.pragma('user_version', { simple: true }) as number;
+  for (let v = current; v < MIGRATIONS.length; v++) {
+    db.transaction(() => {
+      db.exec(MIGRATIONS[v]);
+      db.pragma(`user_version = ${v + 1}`);
+    })();
+  }
+}
+
+export function getSetting(db: DB, key: string): string | undefined {
+  const row = db.prepare('SELECT value FROM settings WHERE key = ?').get(key) as
+    | { value: string }
+    | undefined;
+  return row?.value;
+}
+
+export function setSetting(db: DB, key: string, value: string): void {
+  db.prepare(
+    'INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value',
+  ).run(key, value);
+}
+
+export function logEvent(db: DB, type: string, message: string, data?: unknown): void {
+  db.prepare('INSERT INTO event_log (type, message, data) VALUES (?, ?, ?)').run(
+    type,
+    message,
+    data === undefined ? null : JSON.stringify(data),
+  );
+}
