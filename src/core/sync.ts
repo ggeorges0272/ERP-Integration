@@ -8,6 +8,7 @@ import {
   sameQuantity,
   SevdeskClient,
   SevdeskError,
+  SevdeskPart,
   toBool,
   toNumber,
 } from './sevdesk/client';
@@ -41,6 +42,59 @@ export function resolveUnclearInvoice(db: DB, invoiceId: number, existsInSevdesk
       logEvent(db, 'invoice.resolved', `Beleg ${inv.invoice_number} wird erneut gesendet`, { invoiceId });
     }
   })();
+}
+
+// --- Abgleich unbestätigter Anlagen ------------------------------------------
+
+function markInflight(db: DB, entry: OutboxEntry, payload: Record<string, unknown>): void {
+  db.prepare('UPDATE sync_outbox SET payload = ? WHERE id = ?').run(JSON.stringify({ ...payload, inflight: true }), entry.id);
+}
+
+function sameName(a: string, b: string): boolean {
+  return a.trim().toLowerCase() === b.trim().toLowerCase();
+}
+
+/** Ist dieser SevDesk-Datensatz noch keinem lokalen Datensatz zugeordnet? */
+function isUnlinkedMatch(db: DB, table: 'suppliers' | 'articles', sevdeskId: string): boolean {
+  return !db.prepare(`SELECT 1 FROM ${table} WHERE sevdesk_id = ?`).get(String(sevdeskId));
+}
+
+function linkSupplier(db: DB, localId: number, sevdeskId: string): void {
+  db.prepare('UPDATE suppliers SET sevdesk_id = ? WHERE id = ?').run(sevdeskId, localId);
+}
+
+function linkArticle(db: DB, localId: number, part: SevdeskPart, partNumber: string): void {
+  db.prepare(
+    'UPDATE articles SET sevdesk_id = ?, unit_id = ?, category_id = ?, sev_client_id = ?, part_number = COALESCE(part_number, ?) WHERE id = ?',
+  ).run(
+    String(part.id),
+    part.unity?.id ? String(part.unity.id) : null,
+    part.category?.id ? String(part.category.id) : null,
+    part.sevClient?.id ? String(part.sevClient.id) : null,
+    part.partNumber ?? partNumber,
+    localId,
+  );
+}
+
+/**
+ * Findet beim Pull einen lokalen, noch unverknüpften Datensatz, dessen Anlage in SevDesk
+ * unbestätigt ist (inflight) und zum gefundenen SevDesk-Datensatz passt. So entsteht kein
+ * lokales Duplikat, wenn der Pull vor dem Wiederholungsversuch läuft.
+ */
+function findInflightCreate(
+  db: DB,
+  type: 'create_supplier' | 'create_article',
+  matches: (localId: number) => boolean,
+): { entryId: number; localId: number } | undefined {
+  const rows = db
+    .prepare(`SELECT id, payload FROM sync_outbox WHERE type = ? AND status != 'done' AND json_extract(payload, '$.inflight') = 1`)
+    .all(type) as { id: number; payload: string }[];
+  for (const r of rows) {
+    const p = JSON.parse(r.payload);
+    const localId = type === 'create_supplier' ? p.supplierId : p.articleId;
+    if (matches(localId)) return { entryId: r.id, localId };
+  }
+  return undefined;
 }
 
 export interface PullResult {
@@ -82,6 +136,16 @@ export async function pullFromSevdesk(db: DB, client: SevdeskClient): Promise<Pu
         );
         result.suppliers.updated++;
       } else {
+        const pending = findInflightCreate(db, 'create_supplier', (id) => {
+          const local = db.prepare('SELECT name, sevdesk_id FROM suppliers WHERE id = ?').get(id) as { name: string; sevdesk_id: string | null } | undefined;
+          return Boolean(local && !local.sevdesk_id && sameName(local.name, name));
+        });
+        if (pending) {
+          linkSupplier(db, pending.localId, String(c.id));
+          markDone(db, pending.entryId);
+          result.suppliers.updated++;
+          continue;
+        }
         db.prepare('INSERT INTO suppliers (sevdesk_id, name, customer_number) VALUES (?, ?, ?)').run(
           String(c.id),
           name,
@@ -120,6 +184,17 @@ export async function pullFromSevdesk(db: DB, client: SevdeskClient): Promise<Pu
         ).run({ ...fields, stock: round(sevStock + d, 4), id: existing.id });
         result.articles.updated++;
       } else {
+        const pending = findInflightCreate(db, 'create_article', (id) => {
+          const local = db.prepare('SELECT part_number, sevdesk_id FROM articles WHERE id = ?').get(id) as { part_number: string | null; sevdesk_id: string | null } | undefined;
+          return Boolean(local && !local.sevdesk_id && p.partNumber && (local.part_number || `ERP-${id}`) === p.partNumber);
+        });
+        if (pending) {
+          // Bestand nicht übernehmen: lokale Bewegungen folgen als eigene Deltas.
+          linkArticle(db, pending.localId, p, p.partNumber!);
+          markDone(db, pending.entryId);
+          result.articles.updated++;
+          continue;
+        }
         db.prepare(
           `INSERT INTO articles (sevdesk_id, name, part_number, unit_id, category_id, sev_client_id, purchase_price,
              sale_price_net, tax_rate, stock_enabled, stock)
@@ -187,32 +262,35 @@ async function processEntry(
     case 'create_supplier': {
       const s = getSupplier(db, payload.supplierId);
       if (s.sevdesk_id) return;
+      // Ein früherer Versuch hat evtl. angelegt, aber keine Antwort erhalten → erst suchen.
+      if (payload.inflight) {
+        const existing = (await client.listSuppliers()).find((c) => isUnlinkedMatch(db, 'suppliers', c.id) && sameName(contactDisplayName(c), s.name));
+        if (existing) return linkSupplier(db, s.id, String(existing.id));
+      }
+      markInflight(db, entry, payload);
       const created = await client.createSupplier({ name: s.name, customerNumber: s.customer_number ?? undefined });
-      db.prepare('UPDATE suppliers SET sevdesk_id = ? WHERE id = ?').run(String(created.id), s.id);
+      linkSupplier(db, s.id, String(created.id));
       return;
     }
     case 'create_article': {
       const a = getArticle(db, payload.articleId);
       if (a.sevdesk_id) return;
+      const partNumber = a.part_number || `ERP-${a.id}`;
+      if (payload.inflight) {
+        const existing = (await client.listParts()).find((p) => isUnlinkedMatch(db, 'articles', p.id) && p.partNumber === partNumber);
+        if (existing) return linkArticle(db, a.id, existing, partNumber);
+      }
+      markInflight(db, entry, payload);
       // Bestand startet in SevDesk bei 0; Bewegungen folgen als eigene Aufträge.
       const created = await client.createPart({
         name: a.name,
-        partNumber: a.part_number || `ERP-${a.id}`,
+        partNumber,
         stock: 0,
         taxRate: a.tax_rate,
         pricePurchase: a.purchase_price,
         priceNet: a.sale_price_net ?? undefined,
       });
-      db.prepare(
-        'UPDATE articles SET sevdesk_id = ?, unit_id = ?, category_id = ?, sev_client_id = ?, part_number = COALESCE(part_number, ?) WHERE id = ?',
-      ).run(
-        String(created.id),
-        created.unity?.id ? String(created.unity.id) : null,
-        created.category?.id ? String(created.category.id) : null,
-        created.sevClient?.id ? String(created.sevClient.id) : null,
-        created.partNumber ?? `ERP-${a.id}`,
-        a.id,
-      );
+      linkArticle(db, a.id, created, partNumber);
       return;
     }
     case 'stock_delta': {

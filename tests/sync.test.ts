@@ -242,6 +242,35 @@ describe('Übertragung nach SevDesk (Push)', () => {
     expect(fake.vouchers).toHaveLength(1);
   });
 
+  it('legt Lieferanten und Artikel nach verlorener Antwort nicht doppelt an', async () => {
+    const sup = createSupplier(db, { name: 'Neu GmbH' });
+    const art = createArticle(db, { name: 'Neuteil', part_number: 'NT-1' });
+    fake.loseCreateResponse.add('/Contact');
+    fake.loseCreateResponse.add('/Part');
+    await pushToSevdesk(db, client);
+    expect(fake.contacts).toHaveLength(1);
+    expect(fake.parts).toHaveLength(1);
+    await pushToSevdesk(db, client, later());
+    expect(fake.contacts).toHaveLength(1);
+    expect(fake.parts).toHaveLength(1);
+    expect(getSupplier(db, sup.id).sevdesk_id).toBe(fake.contacts[0].id);
+    expect(getArticle(db, art.id).sevdesk_id).toBe(fake.parts[0].id);
+  });
+
+  it('ordnet beim Pull unbestätigte Anlagen zu statt lokale Duplikate zu erzeugen', async () => {
+    const sup = createSupplier(db, { name: 'Neu GmbH' });
+    const art = createArticle(db, { name: 'Neuteil' });
+    fake.loseCreateResponse.add('/Contact');
+    fake.loseCreateResponse.add('/Part');
+    await pushToSevdesk(db, client);
+    await pullFromSevdesk(db, client);
+    expect(listSuppliers(db)).toHaveLength(1);
+    expect(listArticles(db)).toHaveLength(1);
+    expect(getSupplier(db, sup.id).sevdesk_id).toBe(fake.contacts[0].id);
+    expect(getArticle(db, art.id).sevdesk_id).toBe(fake.parts[0].id);
+    expect(outboxSummary(db).entries).toHaveLength(0);
+  });
+
   it('wartet bei Serverfehlern und versucht es später erneut', async () => {
     createSupplier(db, { name: 'X' });
     fake.failWith = 503;

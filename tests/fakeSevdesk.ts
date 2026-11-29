@@ -25,6 +25,8 @@ export class FakeSevdesk {
   loseVoucherResponse = false;
   /** Pfade, deren nächste Antwort beim Lesen des Körpers abbricht. */
   breakBodyOnce = new Set<string>();
+  /** POST-Pfade, die anlegen, deren Antwort aber verloren geht (einmalig). */
+  loseCreateResponse = new Set<string>();
   private nextId = 1000;
 
   fetch: FetchLike = async (url, init) => {
@@ -59,6 +61,7 @@ export class FakeSevdesk {
       const b = body as any;
       const c = { id: String(this.nextId++), name: b.name, customerNumber: b.customerNumber, category: { id: String(b.category.id) } };
       this.contacts.push(c);
+      if (this.loseCreateResponse.delete('/Contact')) throw new TypeError('fetch failed');
       return json({ objects: c }, 201);
     }
     if (method === 'GET' && path === '/Part') return page(this.parts);
@@ -95,6 +98,7 @@ export class FakeSevdesk {
         sevClient: { id: '42' },
       };
       this.parts.push(p);
+      if (this.loseCreateResponse.delete('/Part')) throw new TypeError('fetch failed');
       return json({ objects: p }, 201);
     }
     if (method === 'POST' && path === '/Voucher/Factory/uploadTempFile') {
