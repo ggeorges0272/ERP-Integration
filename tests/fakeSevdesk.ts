@@ -17,6 +17,10 @@ export class FakeSevdesk {
   version = '2.0';
   /** Wenn gesetzt, antworten alle Aufrufe mit diesem Status. */
   failWith?: number;
+  /** Wird bei jedem GET /Part/{id} aufgerufen – zum Simulieren gleichzeitiger Änderungen. */
+  onGetPart?: (part: any) => void;
+  /** Schreibt den nächsten PUT, verliert aber die Antwort (Netzabbruch). */
+  losePutResponse = false;
   private nextId = 1000;
 
   fetch: FetchLike = async (url, init) => {
@@ -54,6 +58,7 @@ export class FakeSevdesk {
     let m = /^\/Part\/(\w+)$/.exec(path);
     if (m && method === 'GET') {
       const p = this.parts.find((x) => x.id === m![1]);
+      if (p) this.onGetPart?.(p);
       return p ? json({ objects: [p] }) : json({ objects: [] });
     }
     if (m && method === 'PUT') {
@@ -62,6 +67,10 @@ export class FakeSevdesk {
       const b = body as any;
       if (!b.category || !b.unity || !b.sevClient) return json({ error: { message: 'category, unity, sevClient required' } }, 400);
       p.stock = String(b.stock);
+      if (this.losePutResponse) {
+        this.losePutResponse = false;
+        throw new TypeError('fetch failed');
+      }
       return json({ objects: p });
     }
     if (method === 'POST' && path === '/Part') {

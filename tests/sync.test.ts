@@ -122,6 +122,54 @@ describe('Übertragung nach SevDesk (Push)', () => {
     expect(body.voucherPosSave[0].accountingType).toEqual({ id: 12, objectName: 'AccountingType' });
   });
 
+  it('nutzt Steuerregel 9, wenn das Feld in den Einstellungen leer gespeichert ist', async () => {
+    fake.contacts.push({ id: '1', name: 'L', category: { id: '2' } });
+    await pullFromSevdesk(db, client);
+    setSetting(db, 'voucher_account_id', '5400');
+    setSetting(db, 'voucher_tax_rule_id', '');
+    recordSupplierInvoice(db, { supplier_id: listSuppliers(db)[0].id, invoice_number: 'R', invoice_date: '2026-11-01', positions: [{ taxRate: 19, net: 10 }] });
+    await pushToSevdesk(db, client);
+    expect(fake.vouchers[0].voucher.taxRule).toEqual({ id: 9, objectName: 'TaxRule' });
+  });
+
+  async function receivedArticle(qty: number, sevStock = '100') {
+    fake.contacts.push({ id: '1', name: 'L', category: { id: '2' } });
+    fake.addPart({ id: '50', name: 'Schraube', stock: sevStock });
+    await pullFromSevdesk(db, client);
+    const a = listArticles(db)[0];
+    const o = createOrder(db, { supplier_id: listSuppliers(db)[0].id, lines: [{ article_id: a.id, quantity: qty }] });
+    placeOrder(db, o.id);
+    receiveGoods(db, { order_id: o.id, lines: [{ order_line_id: o.lines[0].id, quantity: qty }] });
+    return fake.parts[0];
+  }
+
+  it('addiert ein Delta nicht doppelt, wenn die Antwort auf das Schreiben verloren geht', async () => {
+    const part = await receivedArticle(10);
+    fake.losePutResponse = true;
+    const r1 = await pushToSevdesk(db, client);
+    expect(r1.failed).toBe(1);
+    expect(part.stock).toBe('110'); // geschrieben, aber App weiß es nicht
+    const r2 = await pushToSevdesk(db, client, later());
+    expect(r2.processed).toBe(1);
+    expect(part.stock).toBe('110');
+    expect(outboxSummary(db).pending).toBe(0);
+  });
+
+  it('erkennt Bestandsänderungen in SevDesk während der Übertragung und rechnet neu', async () => {
+    const part = await receivedArticle(10);
+    let gets = 0;
+    fake.onGetPart = (p) => {
+      if (++gets === 2) p.stock = String(Number(p.stock) - 5); // Verkauf zwischen Lesen und Schreiben
+    };
+    const r1 = await pushToSevdesk(db, client);
+    expect(r1.failed).toBe(1);
+    expect(part.stock).toBe('95');
+    expect(outboxSummary(db).entries[0].last_error).toMatch(/zwischenzeitlich geändert/);
+    fake.onGetPart = undefined;
+    await pushToSevdesk(db, client, later());
+    expect(part.stock).toBe('105');
+  });
+
   it('wartet bei Serverfehlern und versucht es später erneut', async () => {
     createSupplier(db, { name: 'X' });
     fake.failWith = 503;

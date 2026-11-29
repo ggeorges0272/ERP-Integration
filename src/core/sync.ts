@@ -5,6 +5,7 @@ import { getInvoice } from './purchasing';
 import {
   contactDisplayName,
   round,
+  sameQuantity,
   SevdeskClient,
   SevdeskError,
   toBool,
@@ -174,7 +175,21 @@ async function processEntry(
     case 'stock_delta': {
       const a: Article = getArticle(db, payload.articleId);
       if (!a.sevdesk_id) throw new DeferError(`Artikel „${a.name}“ ist noch nicht in SevDesk angelegt`);
-      await client.adjustPartStock(a.sevdesk_id, payload.delta);
+      const current = toNumber((await client.getPart(a.sevdesk_id)).stock);
+      // Ein früherer Versuch hat evtl. geschrieben, aber keine Antwort erhalten (oder die App
+      // wurde danach beendet). Steht SevDesk schon auf dem damals berechneten Zielwert, gilt
+      // das Delta als übertragen und wird nicht ein zweites Mal addiert.
+      const inflight: { from: number; to: number } | undefined = payload.inflight;
+      if (!inflight || !sameQuantity(current, inflight.to)) {
+        const target = round(current + payload.delta, 4);
+        // Zielwert vor dem Schreiben festhalten (Write-Ahead), damit ein Wiederholungsversuch
+        // einen bereits ausgeführten Schreibvorgang erkennt.
+        db.prepare('UPDATE sync_outbox SET payload = ? WHERE id = ?').run(
+          JSON.stringify({ ...payload, inflight: { from: current, to: target } }),
+          entry.id,
+        );
+        await client.setPartStockIfUnchanged(a.sevdesk_id, current, target);
+      }
       const ids: number[] = payload.movementIds ?? [];
       if (ids.length) {
         db.prepare(`UPDATE stock_movements SET synced = 1 WHERE id IN (${ids.map(() => '?').join(',')})`).run(...ids);
@@ -204,7 +219,7 @@ async function processEntry(
         dueDate: inv.due_date ?? undefined,
         positions: breakdown.map((b) => ({ taxRate: b.taxRate, sumNet: b.net, comment: `Rechnung ${inv.invoice_number}` })),
         accountId,
-        taxRuleId: getSetting(db, 'voucher_tax_rule_id') ?? undefined,
+        taxRuleId: getSetting(db, 'voucher_tax_rule_id') || undefined,
         bookkeepingVersion: await version(),
         filename,
       });

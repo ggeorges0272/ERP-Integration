@@ -74,7 +74,7 @@ export class SevdeskError extends Error {
 
   /** Fehler, bei denen sich ein erneuter Versuch lohnt (Netz, Rate-Limit, Serverfehler). */
   get retryable(): boolean {
-    return this.status === 0 || this.status === 429 || this.status >= 500;
+    return this.status === 0 || this.status === 409 || this.status === 429 || this.status >= 500;
   }
 }
 
@@ -214,20 +214,29 @@ export class SevdeskClient {
   }
 
   /**
-   * Verändert den Bestand um ein Delta. Liest dazu den aktuellen Bestand aus SevDesk,
-   * damit Abgänge durch Rechnungen in SevDesk nicht überschrieben werden.
-   * Gibt den neuen Bestand zurück.
+   * Setzt den Bestand eines Artikels auf `newStock`, aber nur, wenn er in SevDesk noch
+   * `expectedStock` beträgt. SevDesk bietet keine atomare Delta-Operation; deshalb wird
+   * unmittelbar vor dem Schreiben erneut gelesen. Hat sich der Bestand inzwischen geändert
+   * (z. B. durch eine Rechnung in SevDesk), wird mit einem wiederholbaren Konflikt (409)
+   * abgebrochen und der Aufruf rechnet beim nächsten Versuch mit dem neuen Wert.
+   * Ein verbleibendes Restfenster von wenigen Millisekunden zwischen Prüfung und Schreiben
+   * lässt sich mit der SevDesk-API nicht schließen.
    */
-  async adjustPartStock(id: string, delta: number): Promise<number> {
+  async setPartStockIfUnchanged(id: string, expectedStock: number, newStock: number): Promise<void> {
     const part = await this.getPart(id);
-    const newStock = round(toNumber(part.stock) + delta, 4);
-    const body: Record<string, unknown> = { stock: newStock };
+    const current = toNumber(part.stock);
+    if (!sameQuantity(current, expectedStock)) {
+      throw new SevdeskError(
+        `Bestand von Artikel ${id} wurde in SevDesk zwischenzeitlich geändert (${expectedStock} → ${current})`,
+        409,
+      );
+    }
+    const body: Record<string, unknown> = { stock: round(newStock, 4) };
     // Laut Doku sind diese Felder bei PUT /Part Pflicht.
     if (part.category?.id) body.category = { id: Number(part.category.id), objectName: 'Category' };
     if (part.unity?.id) body.unity = { id: Number(part.unity.id), objectName: 'Unity' };
     if (part.sevClient?.id) body.sevClient = { id: Number(part.sevClient.id), objectName: 'SevClient' };
     await this.request('PUT', `/Part/${encodeURIComponent(id)}`, { json: body });
-    return newStock;
   }
 
   /** Lädt eine Datei (z. B. PDF der Lieferantenrechnung) hoch; liefert den temporären Dateinamen. */
@@ -268,7 +277,7 @@ export function buildVoucherBody(input: VoucherInput): Record<string, unknown> {
   if (input.supplierId) voucher.supplier = { id: Number(input.supplierId), objectName: 'Contact' };
   if (input.dueDate) voucher.paymentDeadline = toGermanDate(input.dueDate);
   if (input.bookkeepingVersion === '2.0') {
-    voucher.taxRule = { id: Number(input.taxRuleId ?? 9), objectName: 'TaxRule' };
+    voucher.taxRule = { id: Number(input.taxRuleId?.trim() || 9), objectName: 'TaxRule' };
   } else {
     voucher.taxType = 'default';
   }
@@ -299,6 +308,10 @@ export function toNumber(v: unknown): number {
   if (v === null || v === undefined || v === '') return 0;
   const n = typeof v === 'number' ? v : Number(String(v).replace(',', '.'));
   return Number.isFinite(n) ? n : 0;
+}
+
+export function sameQuantity(a: number, b: number): boolean {
+  return Math.abs(a - b) < 1e-6;
 }
 
 export function toBool(v: unknown): boolean {
