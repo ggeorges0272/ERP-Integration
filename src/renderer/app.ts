@@ -40,7 +40,7 @@ const today = () => new Date().toISOString().slice(0, 10);
 
 const STATUS: Record<string, string> = {
   draft: 'Entwurf', ordered: 'Bestellt', partially_received: 'Teilweise geliefert', received: 'Geliefert',
-  cancelled: 'Storniert', pending: 'Wartet', transferred: 'In SevDesk', failed: 'Fehler', done: 'Erledigt',
+  cancelled: 'Storniert', pending: 'Wartet', unclear: 'Unklar – bitte prüfen', transferred: 'In SevDesk', failed: 'Fehler', done: 'Erledigt',
 };
 const badge = (s: string) => h('span', { class: `badge ${s}` }, STATUS[s] ?? s);
 
@@ -382,7 +382,14 @@ async function invoicesView() {
       h('thead', {}, h('tr', {}, h('th', {}, 'Rechnung'), h('th', {}, 'Lieferant'), h('th', {}, 'Bestellung'), h('th', {}, 'Datum'), h('th', { class: 'num' }, 'Brutto'), h('th', {}, 'Status'))),
       h('tbody', {}, list.map((i) => h('tr', {}, h('td', {}, i.invoice_number), h('td', {}, i.supplier_name), h('td', {}, i.order_number ?? '–'),
         h('td', {}, deDate(i.invoice_date)), h('td', { class: 'num' }, eur(i.sum_gross)),
-        h('td', {}, badge(i.status), i.error ? h('div', { class: 'error small' }, i.error) : null))))) : h('p', { class: 'muted' }, 'Noch keine Rechnungen erfasst.'));
+        h('td', {}, badge(i.status), i.error ? h('div', { class: 'error small' }, i.error) : null,
+          i.status === 'unclear' && h('div', { class: 'toolbar mt' },
+            h('button', { class: 'secondary small-btn', onclick: async () => {
+              if (await run(() => erp.call('resolveUnclearInvoice', i.id, true), 'Als übertragen markiert')) go('invoices');
+            } }, 'Ist in SevDesk vorhanden'),
+            h('button', { class: 'secondary small-btn', onclick: async () => {
+              if (await run(() => erp.call('resolveUnclearInvoice', i.id, false), 'Wird erneut gesendet')) go('invoices');
+            } }, 'Fehlt – erneut senden'))))))) : h('p', { class: 'muted' }, 'Noch keine Rechnungen erfasst.'));
 }
 
 // ---------------------------------------------------------------------------

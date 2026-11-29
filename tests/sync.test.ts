@@ -3,7 +3,7 @@ import { openDatabase, DB, setSetting } from '../src/core/db';
 import { createArticle, createSupplier, getArticle, getSupplier, listArticles, listSuppliers } from '../src/core/masterdata';
 import { createOrder, getInvoice, placeOrder, receiveGoods, recordSupplierInvoice } from '../src/core/purchasing';
 import { outboxSummary, retryFailed } from '../src/core/outbox';
-import { pullFromSevdesk, pushToSevdesk } from '../src/core/sync';
+import { pullFromSevdesk, pushToSevdesk, resolveUnclearInvoice } from '../src/core/sync';
 import { buildVoucherBody, SevdeskClient } from '../src/core/sevdesk/client';
 import { FakeSevdesk } from './fakeSevdesk';
 
@@ -168,6 +168,55 @@ describe('Übertragung nach SevDesk (Push)', () => {
     fake.onGetPart = undefined;
     await pushToSevdesk(db, client, later());
     expect(part.stock).toBe('105');
+  });
+
+  async function unclearInvoice() {
+    fake.contacts.push({ id: '1', name: 'L', category: { id: '2' } });
+    await pullFromSevdesk(db, client);
+    setSetting(db, 'voucher_account_id', '5400');
+    const inv = recordSupplierInvoice(db, { supplier_id: listSuppliers(db)[0].id, invoice_number: 'R-9', invoice_date: '2026-11-01', positions: [{ taxRate: 19, net: 10 }] });
+    fake.loseVoucherResponse = true;
+    await pushToSevdesk(db, client);
+    return inv;
+  }
+
+  it('sendet einen Beleg nach verlorener Antwort nicht automatisch erneut', async () => {
+    const inv = await unclearInvoice();
+    expect(fake.vouchers).toHaveLength(1);
+    expect(getInvoice(db, inv.id).status).toBe('unclear');
+    retryFailed(db);
+    await pushToSevdesk(db, client, later());
+    expect(fake.vouchers).toHaveLength(1); // kein Duplikat
+    expect(getInvoice(db, inv.id).status).toBe('unclear');
+  });
+
+  it('klärt unklare Belege: vorhanden → übertragen', async () => {
+    const inv = await unclearInvoice();
+    resolveUnclearInvoice(db, inv.id, true);
+    expect(getInvoice(db, inv.id).status).toBe('transferred');
+    expect(outboxSummary(db).entries).toHaveLength(0);
+  });
+
+  it('klärt unklare Belege: fehlt → erneut senden', async () => {
+    const inv = await unclearInvoice();
+    fake.vouchers.length = 0; // in SevDesk doch nicht vorhanden
+    resolveUnclearInvoice(db, inv.id, false);
+    await pushToSevdesk(db, client);
+    expect(fake.vouchers).toHaveLength(1);
+    expect(getInvoice(db, inv.id).status).toBe('transferred');
+  });
+
+  it('wiederholt Belege normal, wenn SevDesk eindeutig ablehnt', async () => {
+    fake.contacts.push({ id: '1', name: 'L', category: { id: '2' } });
+    await pullFromSevdesk(db, client);
+    setSetting(db, 'voucher_account_id', '5400');
+    const inv = recordSupplierInvoice(db, { supplier_id: listSuppliers(db)[0].id, invoice_number: 'R-1', invoice_date: '2026-11-01', positions: [{ taxRate: 19, net: 10 }] });
+    fake.failWith = 429;
+    await pushToSevdesk(db, client);
+    expect(getInvoice(db, inv.id).status).toBe('pending');
+    fake.failWith = undefined;
+    await pushToSevdesk(db, client, later());
+    expect(getInvoice(db, inv.id).status).toBe('transferred');
   });
 
   it('wartet bei Serverfehlern und versucht es später erneut', async () => {

@@ -151,6 +151,15 @@ describe('Summen', () => {
   it('rundet kaufmännisch', () => {
     expect(computeTotals([{ quantity: 3, unit_price_net: 0.335, tax_rate: 19 }]).net).toBe(1.01);
   });
+
+  it('Bestellung und daraus übernommene Rechnung haben dieselbe Steuer', () => {
+    const { s } = setup();
+    const o = createOrder(db, { supplier_id: s.id, lines: [{ description: 'Kleinteil', quantity: 0.5, unit_price_net: 0.05, tax_rate: 19 }] });
+    placeOrder(db, o.id);
+    const inv = recordSupplierInvoice(db, { order_id: o.id, invoice_number: 'K1', invoice_date: '2026-11-29' });
+    expect(getOrder(db, o.id).totals).toMatchObject({ net: 0.03, tax: 0.01, gross: 0.04 });
+    expect(inv).toMatchObject({ sum_net: 0.03, sum_tax: 0.01, sum_gross: 0.04 });
+  });
 });
 
 describe('PDF', () => {

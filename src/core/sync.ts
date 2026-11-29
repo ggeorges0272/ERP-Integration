@@ -14,6 +14,35 @@ import {
 import { readFileSync } from 'node:fs';
 import { basename } from 'node:path';
 
+/**
+ * Klärt eine Rechnung mit unklarem Übertragungsstatus.
+ * existsInSevdesk = true: Beleg ist vorhanden → als übertragen markieren.
+ * existsInSevdesk = false: Beleg fehlt → erneut senden.
+ */
+export function resolveUnclearInvoice(db: DB, invoiceId: number, existsInSevdesk: boolean): void {
+  const inv = getInvoice(db, invoiceId);
+  if (inv.status !== 'unclear') throw new Error('Diese Rechnung hat keinen unklaren Status');
+  const entry = db
+    .prepare(`SELECT * FROM sync_outbox WHERE type = 'supplier_invoice' AND json_extract(payload, '$.invoiceId') = ? ORDER BY id DESC`)
+    .get(invoiceId) as OutboxEntry | undefined;
+  db.transaction(() => {
+    if (existsInSevdesk) {
+      db.prepare(`UPDATE supplier_invoices SET status = 'transferred', sevdesk_voucher_id = 'manuell', error = NULL WHERE id = ?`).run(invoiceId);
+      if (entry) markDone(db, entry.id);
+      logEvent(db, 'invoice.resolved', `Beleg ${inv.invoice_number} als in SevDesk vorhanden bestätigt`, { invoiceId });
+    } else {
+      db.prepare(`UPDATE supplier_invoices SET status = 'pending', error = NULL WHERE id = ?`).run(invoiceId);
+      if (entry) {
+        const { inflight: _drop, ...rest } = JSON.parse(entry.payload);
+        db.prepare(
+          `UPDATE sync_outbox SET payload = ?, status = 'pending', attempts = 0, last_error = NULL, next_attempt_at = datetime('now') WHERE id = ?`,
+        ).run(JSON.stringify(rest), entry.id);
+      }
+      logEvent(db, 'invoice.resolved', `Beleg ${inv.invoice_number} wird erneut gesendet`, { invoiceId });
+    }
+  })();
+}
+
 export interface PullResult {
   suppliers: { created: number; updated: number };
   articles: { created: number; updated: number };
@@ -27,6 +56,13 @@ export interface PushResult {
 
 /** Ein Auftrag kann noch nicht ausgeführt werden, weil ein anderer zuerst laufen muss. */
 class DeferError extends Error {}
+
+/**
+ * Ob SevDesk einen Beleg angelegt hat, ist unklar (Antwort verloren, Absturz). Ein erneutes
+ * Senden könnte einen doppelten Beleg erzeugen; deshalb muss der Nutzer es klären
+ * (siehe resolveUnclearInvoice).
+ */
+export class AmbiguousVoucherError extends Error {}
 
 /** Holt Lieferanten und Artikel aus SevDesk und gleicht die lokale Datenbank ab. */
 export async function pullFromSevdesk(db: DB, client: SevdeskClient): Promise<PullResult> {
@@ -111,6 +147,13 @@ export async function pushToSevdesk(db: DB, client: SevdeskClient, now = new Dat
       markDone(db, entry.id);
       result.processed++;
     } catch (err) {
+      if (err instanceof AmbiguousVoucherError) {
+        markFailedAttempt(db, entry.id, err.message, false, now);
+        const { invoiceId } = JSON.parse(entry.payload);
+        db.prepare(`UPDATE supplier_invoices SET status = 'unclear', error = ? WHERE id = ?`).run(err.message, invoiceId);
+        result.failed++;
+        continue;
+      }
       if (err instanceof DeferError) {
         markFailedAttempt(db, entry.id, err.message, true, now);
         result.deferred++;
@@ -199,6 +242,11 @@ async function processEntry(
     case 'supplier_invoice': {
       const inv = getInvoice(db, payload.invoiceId);
       if (inv.sevdesk_voucher_id) return;
+      if (payload.inflight) {
+        throw new AmbiguousVoucherError(
+          `Unklar, ob Beleg ${inv.invoice_number} in SevDesk angelegt wurde. Bitte in SevDesk prüfen und hier bestätigen.`,
+        );
+      }
       const supplier = getSupplier(db, inv.supplier_id);
       if (!supplier.sevdesk_id) throw new DeferError(`Lieferant „${supplier.name}“ ist noch nicht in SevDesk angelegt`);
       const accountId = getSetting(db, 'voucher_account_id');
@@ -211,7 +259,12 @@ async function processEntry(
         filename = await client.uploadVoucherFile(basename(inv.file_path), new Uint8Array(data));
       }
       const breakdown: { taxRate: number; net: number }[] = JSON.parse(inv.tax_breakdown);
-      const voucherId = await client.createExpenseVoucher({
+      // Write-Ahead: ab hier ist ein Ergebnis ohne Antwort mehrdeutig.
+      const setPayload = db.prepare('UPDATE sync_outbox SET payload = ? WHERE id = ?');
+      setPayload.run(JSON.stringify({ ...payload, inflight: true }), entry.id);
+      let voucherId: string;
+      try {
+        voucherId = await client.createExpenseVoucher({
         supplierId: supplier.sevdesk_id,
         supplierName: supplier.name,
         invoiceNumber: inv.invoice_number,
@@ -223,6 +276,18 @@ async function processEntry(
         bookkeepingVersion: await version(),
         filename,
       });
+      } catch (err) {
+        // Eine eindeutige Ablehnung (4xx) heißt: nichts angelegt → normal wiederholbar.
+        const definite = err instanceof SevdeskError && err.status >= 400 && err.status < 500;
+        if (!definite) {
+          throw new AmbiguousVoucherError(
+            `Keine eindeutige Antwort von SevDesk zu Beleg ${inv.invoice_number} (${(err as Error).message}). ` +
+              'Bitte in SevDesk prüfen, ob der Beleg existiert, und hier bestätigen.',
+          );
+        }
+        setPayload.run(JSON.stringify(payload), entry.id);
+        throw err;
+      }
       db.prepare(`UPDATE supplier_invoices SET sevdesk_voucher_id = ?, status = 'transferred', error = NULL WHERE id = ?`).run(
         voucherId,
         inv.id,

@@ -84,7 +84,7 @@ export interface SupplierInvoice {
   tax_breakdown: string;
   file_path: string | null;
   sevdesk_voucher_id: string | null;
-  status: 'pending' | 'transferred' | 'failed';
+  status: 'pending' | 'transferred' | 'failed' | 'unclear';
   error: string | null;
 }
 
@@ -225,7 +225,11 @@ export function computeTotals(lines: { quantity: number; unit_price_net: number;
   for (const l of lines) groups.set(l.tax_rate, (groups.get(l.tax_rate) ?? 0) + l.quantity * l.unit_price_net);
   const byTaxRate = [...groups.entries()]
     .sort((a, b) => b[0] - a[0])
-    .map(([taxRate, net]) => ({ taxRate, net: round(net, 2), tax: round((net * taxRate) / 100, 2) }));
+    .map(([taxRate, rawNet]) => {
+      // Steuer auf dem gerundeten Netto – genauso wie bei der Rechnungserfassung.
+      const net = round(rawNet, 2);
+      return { taxRate, net, tax: round((net * taxRate) / 100, 2) };
+    });
   const net = round(byTaxRate.reduce((s, g) => s + g.net, 0), 2);
   const tax = round(byTaxRate.reduce((s, g) => s + g.tax, 0), 2);
   return { net, tax, gross: round(net + tax, 2), byTaxRate };

@@ -21,6 +21,8 @@ export class FakeSevdesk {
   onGetPart?: (part: any) => void;
   /** Schreibt den nächsten PUT, verliert aber die Antwort (Netzabbruch). */
   losePutResponse = false;
+  /** Legt den nächsten Beleg an, verliert aber die Antwort. */
+  loseVoucherResponse = false;
   private nextId = 1000;
 
   fetch: FetchLike = async (url, init) => {
@@ -96,6 +98,10 @@ export class FakeSevdesk {
     if (method === 'POST' && path === '/Voucher/Factory/saveVoucher') {
       const v = { id: String(this.nextId++), ...(body as any) };
       this.vouchers.push(v);
+      if (this.loseVoucherResponse) {
+        this.loseVoucherResponse = false;
+        throw new TypeError('fetch failed');
+      }
       return json({ objects: { voucher: { id: v.id }, voucherPos: [] } }, 201);
     }
     return json({ error: { message: `Unbekannt: ${method} ${path}` } }, 404);

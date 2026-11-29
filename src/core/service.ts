@@ -2,7 +2,7 @@ import { DB, getSetting, setSetting } from './db';
 import * as md from './masterdata';
 import * as po from './purchasing';
 import { outboxSummary, retryFailed } from './outbox';
-import { pullFromSevdesk, pushToSevdesk } from './sync';
+import { pullFromSevdesk, pushToSevdesk, resolveUnclearInvoice } from './sync';
 import { SevdeskClient, DEFAULT_BASE_URL, FetchLike } from './sevdesk/client';
 import { renderOrderPdf, CompanyInfo } from './pdf';
 import { activateLicense, licenseStatus } from './license';
@@ -117,6 +117,11 @@ export class ErpService {
     return r;
   };
   listInvoices = () => po.listInvoices(this.db);
+  resolveUnclearInvoice = (invoiceId: number, existsInSevdesk: boolean) => {
+    resolveUnclearInvoice(this.db, invoiceId, existsInSevdesk);
+    if (!existsInSevdesk) this.kickPush();
+    return true;
+  };
   recordInvoice = (input: po.InvoiceInput) => {
     this.requireWrite();
     const r = po.recordSupplierInvoice(this.db, input);
@@ -204,6 +209,6 @@ export const IPC_METHODS = [
   'listSuppliers', 'createSupplier', 'updateSupplier', 'listArticles', 'createArticle', 'updateArticle',
   'articlesBelowMinStock', 'adjustStock', 'listMovements',
   'listOrders', 'getOrder', 'createOrder', 'updateOrder', 'deleteDraft', 'placeOrder', 'cancelOrder',
-  'receiveGoods', 'listInvoices', 'recordInvoice',
+  'receiveGoods', 'listInvoices', 'recordInvoice', 'resolveUnclearInvoice',
   'syncNow', 'syncStatus', 'outbox', 'retryFailed', 'recentEvents',
 ] as const satisfies readonly (keyof ErpService)[];
