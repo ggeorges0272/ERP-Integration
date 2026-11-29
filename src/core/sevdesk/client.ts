@@ -124,7 +124,13 @@ export class SevdeskClient {
     } catch (err) {
       throw new SevdeskError(`SevDesk nicht erreichbar: ${(err as Error).message}`, 0);
     }
-    const text = await res.text();
+    let text: string;
+    try {
+      text = await res.text();
+    } catch (err) {
+      // Abbruch erst beim Lesen der Antwort: wie ein Netzfehler behandeln (wiederholbar).
+      throw new SevdeskError(`Verbindung zu SevDesk abgebrochen: ${(err as Error).message}`, 0);
+    }
     if (!res.ok) {
       let msg = text;
       try {

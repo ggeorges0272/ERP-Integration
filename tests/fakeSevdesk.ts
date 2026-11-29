@@ -23,6 +23,8 @@ export class FakeSevdesk {
   losePutResponse = false;
   /** Legt den nächsten Beleg an, verliert aber die Antwort. */
   loseVoucherResponse = false;
+  /** Pfade, deren nächste Antwort beim Lesen des Körpers abbricht. */
+  breakBodyOnce = new Set<string>();
   private nextId = 1000;
 
   fetch: FetchLike = async (url, init) => {
@@ -34,6 +36,9 @@ export class FakeSevdesk {
     else if (init?.body instanceof FormData) body = init.body;
     this.requests.push({ method, path, query: u.searchParams, body, headers: init?.headers as Record<string, string> });
 
+    if (this.breakBodyOnce.delete(path)) {
+      return new Response(new ReadableStream({ start: (c) => c.error(new TypeError('terminated')) }), { status: 200 });
+    }
     if (this.failWith) return json({ error: { message: 'Fehler simuliert' } }, this.failWith);
     if ((init?.headers as Record<string, string>)?.Authorization !== 'test-token') {
       return json({ error: { message: 'Authentication required' } }, 401);

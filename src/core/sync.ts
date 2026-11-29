@@ -259,6 +259,8 @@ async function processEntry(
         filename = await client.uploadVoucherFile(basename(inv.file_path), new Uint8Array(data));
       }
       const breakdown: { taxRate: number; net: number }[] = JSON.parse(inv.tax_breakdown);
+      // Vor dem Write-Ahead-Marker ermitteln: ein Fehler hier ist eindeutig wiederholbar.
+      const bookkeepingVersion = await version();
       // Write-Ahead: ab hier ist ein Ergebnis ohne Antwort mehrdeutig.
       const setPayload = db.prepare('UPDATE sync_outbox SET payload = ? WHERE id = ?');
       setPayload.run(JSON.stringify({ ...payload, inflight: true }), entry.id);
@@ -273,7 +275,7 @@ async function processEntry(
         positions: breakdown.map((b) => ({ taxRate: b.taxRate, sumNet: b.net, comment: `Rechnung ${inv.invoice_number}` })),
         accountId,
         taxRuleId: getSetting(db, 'voucher_tax_rule_id') || undefined,
-        bookkeepingVersion: await version(),
+        bookkeepingVersion,
         filename,
       });
       } catch (err) {

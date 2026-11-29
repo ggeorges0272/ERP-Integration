@@ -219,6 +219,29 @@ describe('Übertragung nach SevDesk (Push)', () => {
     expect(getInvoice(db, inv.id).status).toBe('transferred');
   });
 
+  it('wiederholt bei Abbruch beim Lesen der Antwort statt endgültig zu scheitern', async () => {
+    const part = await receivedArticle(10);
+    fake.breakBodyOnce.add('/Part/50');
+    const r = await pushToSevdesk(db, client);
+    expect(r.failed).toBe(1);
+    expect(outboxSummary(db).entries[0].status).toBe('pending');
+    await pushToSevdesk(db, client, later());
+    expect(part.stock).toBe('110');
+  });
+
+  it('Fehler bei der Versionsabfrage machen einen Beleg nicht „unklar“', async () => {
+    fake.contacts.push({ id: '1', name: 'L', category: { id: '2' } });
+    await pullFromSevdesk(db, client);
+    setSetting(db, 'voucher_account_id', '5400');
+    const inv = recordSupplierInvoice(db, { supplier_id: listSuppliers(db)[0].id, invoice_number: 'V-1', invoice_date: '2026-11-01', positions: [{ taxRate: 19, net: 10 }] });
+    fake.breakBodyOnce.add('/Tools/bookkeepingSystemVersion');
+    await pushToSevdesk(db, client);
+    expect(getInvoice(db, inv.id).status).toBe('pending');
+    await pushToSevdesk(db, client, later());
+    expect(getInvoice(db, inv.id).status).toBe('transferred');
+    expect(fake.vouchers).toHaveLength(1);
+  });
+
   it('wartet bei Serverfehlern und versucht es später erneut', async () => {
     createSupplier(db, { name: 'X' });
     fake.failWith = 503;
