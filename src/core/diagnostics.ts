@@ -79,12 +79,12 @@ export function diagnosticReport(db: DB, env: DiagnosticEnv, now = new Date()): 
   out.push(`${backups.length} vorhanden${backups[0] ? `, neueste ${backups[0].created} (${backups[0].reason})` : ''}`);
 
   section('Letzte Ereignisse');
-  const events = db.prepare('SELECT created_at, type, message FROM event_log ORDER BY id DESC LIMIT 200').all() as {
+  // Nur Art und Zeitpunkt: die Meldungstexte enthalten Namen von Lieferanten, Artikeln und Empfängern.
+  const events = db.prepare('SELECT created_at, type FROM event_log ORDER BY id DESC LIMIT 200').all() as {
     created_at: string;
     type: string;
-    message: string;
   }[];
-  for (const e of events) out.push(`${e.created_at} ${e.type} ${e.message}`);
+  for (const e of events) out.push(`${e.created_at} ${e.type}`);
 
   section('Log (letzte Zeilen)');
   out.push(...tailLog(env.logFile, 500));

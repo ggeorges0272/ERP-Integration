@@ -1,7 +1,8 @@
 import Database from 'better-sqlite3';
-import { existsSync, mkdirSync, readdirSync, rmSync, statSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, readdirSync, renameSync, rmSync, statSync } from 'node:fs';
 import { join } from 'node:path';
-import { DB, SCHEMA_VERSION } from './db';
+import { DB, getSetting, SCHEMA_VERSION } from './db';
+import { holdOutbox } from './outbox';
 import { getLogger } from './logger';
 
 /**
@@ -20,6 +21,11 @@ export interface BackupInfo {
 }
 
 export const KEEP_BACKUPS = 30;
+
+/** Sicherungsordner: Einstellung `backup_dir` (z. B. NAS) oder <Datenordner>/sicherungen. */
+export function backupDirFor(db: DB, dataDir: string): string {
+  return getSetting(db, 'backup_dir') || join(dataDir, 'sicherungen');
+}
 const NAME = /^erp-(\d{4}-\d{2}-\d{2})_(\d{2})-(\d{2})-(\d{2})-([a-z-]+)\.sqlite$/;
 
 function stamp(d: Date): string {
@@ -88,5 +94,42 @@ export function checkBackupFile(file: string): { schemaVersion: number } {
     throw e;
   } finally {
     probe?.close();
+  }
+}
+
+/**
+ * Erster Schritt der Wiederherstellung: Kopie der gewählten Sicherung neben die Datenbank legen
+ * und prüfen. Danach darf das Aufräumen alter Sicherungen die Quelle ruhig löschen.
+ */
+export function stageRestore(source: string, dbFile: string): string {
+  const staged = `${dbFile}.wiederherstellung`;
+  copyFileSync(source, staged);
+  try {
+    checkBackupFile(staged);
+  } catch (e) {
+    rmSync(staged, { force: true });
+    throw e;
+  }
+  return staged;
+}
+
+/**
+ * Zweiter Schritt (Datenbank ist bereits geschlossen): gestagte Kopie einsetzen und die
+ * Übertragung zu SevDesk anhalten, falls die Sicherung noch offene Aufträge enthält –
+ * die könnten seit der Sicherung schon übertragen worden sein.
+ */
+export function finishRestore(staged: string, dbFile: string, now = new Date()): { pending: number } {
+  for (const ext of ['-wal', '-shm']) rmSync(dbFile + ext, { force: true });
+  renameSync(staged, dbFile);
+  const db = new Database(dbFile);
+  try {
+    const hasOutbox = db.prepare(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'sync_outbox'`).get();
+    const pending = hasOutbox
+      ? (db.prepare(`SELECT COUNT(*) AS n FROM sync_outbox WHERE status = 'pending'`).get() as { n: number }).n
+      : 0;
+    if (pending > 0) holdOutbox(db, now);
+    return { pending };
+  } finally {
+    db.close();
   }
 }

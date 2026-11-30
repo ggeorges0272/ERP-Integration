@@ -5,7 +5,10 @@ import { join } from 'node:path';
 import Database from 'better-sqlite3';
 import { openDatabase, setSetting, SCHEMA_VERSION } from '../src/core/db';
 import { createFileLogger, getLogger, redact, setLogger, tailLog } from '../src/core/logger';
-import { checkBackupFile, createBackup, dailyBackupIfDue, listBackups, pruneBackups } from '../src/core/backup';
+import { checkBackupFile, createBackup, dailyBackupIfDue, finishRestore, listBackups, pruneBackups, stageRestore } from '../src/core/backup';
+import { enqueue, outboxHeldSince, releaseOutboxHold } from '../src/core/outbox';
+import { pushToSevdesk } from '../src/core/sync';
+import { SevdeskClient } from '../src/core/sevdesk/client';
 import { diagnosticReport } from '../src/core/diagnostics';
 import { createSupplier } from '../src/core/masterdata';
 
@@ -87,6 +90,50 @@ describe('Datensicherung', () => {
   });
 });
 
+describe('Wiederherstellung', () => {
+  it('nutzt eine Kopie der Quelle, damit das Aufräumen sie löschen darf', () => {
+    const file = join(dir, 'erp.sqlite');
+    const db = openDatabase(file);
+    createSupplier(db, { name: 'Alt GmbH' });
+    const backups = join(dir, 'sicherungen');
+    const oldest = createBackup(db, backups, 'manuell', new Date(2026, 0, 1, 8, 0, 0));
+    createSupplier(db, { name: 'Neu GmbH' });
+    const staged = stageRestore(oldest.file, file);
+    createBackup(db, backups, 'vor-wiederherstellung');
+    pruneBackups(backups, 1); // löscht die gewählte Quelle
+    expect(existsSync(oldest.file)).toBe(false);
+    db.close();
+    expect(finishRestore(staged, file)).toEqual({ pending: 1 }); // „Lieferant anlegen“ aus der Sicherung
+    expect(existsSync(staged)).toBe(false);
+    const restored = openDatabase(file);
+    expect(restored.prepare('SELECT name FROM suppliers ORDER BY id').all()).toEqual([{ name: 'Alt GmbH' }]);
+    restored.close();
+    writeFileSync(join(dir, 'kaputt.sqlite'), 'kein sqlite');
+    expect(() => stageRestore(join(dir, 'kaputt.sqlite'), file)).toThrow(/keine Datenbank/);
+    expect(existsSync(`${file}.wiederherstellung`)).toBe(false);
+  });
+
+  it('hält offene Übertragungen aus der Sicherung an, bis sie freigegeben oder verworfen werden', async () => {
+    const file = join(dir, 'erp.sqlite');
+    const db = openDatabase(file);
+    enqueue(db, 'stock_delta', { articleId: 1, delta: 5 });
+    const b = createBackup(db, join(dir, 'sicherungen'), 'manuell');
+    db.close();
+    expect(finishRestore(stageRestore(b.file, file), file)).toEqual({ pending: 1 });
+    const restored = openDatabase(file);
+    expect(outboxHeldSince(restored)).toBeTruthy();
+    // angehalten: kein Aufruf bei SevDesk
+    const calls: string[] = [];
+    const client = new SevdeskClient({ token: 't', fetch: (async (url: string) => { calls.push(url); throw new Error('nicht erwartet'); }) as never });
+    expect(await pushToSevdesk(restored, client)).toEqual({ processed: 0, failed: 0, deferred: 0, held: true });
+    expect(calls).toEqual([]);
+    expect(releaseOutboxHold(restored, true)).toBe(1);
+    expect(outboxHeldSince(restored)).toBeUndefined();
+    expect(restored.prepare(`SELECT status, last_error FROM sync_outbox`).get()).toMatchObject({ status: 'failed', last_error: expect.stringMatching(/Wiederherstellung verworfen/) });
+    restored.close();
+  });
+});
+
 describe('Diagnosebericht', () => {
   it('enthält Versionen, Zählerstände und Log, aber keine Geheimnisse', () => {
     const log = createFileLogger({ dir: join(dir, 'logs') });
@@ -97,6 +144,7 @@ describe('Diagnosebericht', () => {
     setSetting(db, 'smtp_host', 'smtp.example.de');
     setSetting(db, 'company_iban', 'DE00123');
     createSupplier(db, { name: 'Vinyas GmbH' });
+    db.prepare(`INSERT INTO event_log (type, message) VALUES ('order.mailed', 'Bestellung an einkauf@kunde.de gesendet')`).run();
     const r = diagnosticReport(db, {
       appVersion: '0.1.0', versions: { electron: '45.5.0', node: '24.22.3' }, platform: 'win32 x64',
       dataDir: dir, backupDir: join(dir, 'sicherungen'), logFile: log.file, debug: false,
@@ -110,5 +158,8 @@ describe('Diagnosebericht', () => {
     expect(r).not.toContain('TOKEN-SECRET-42');
     expect(r).not.toContain('pw123');
     expect(r).not.toContain('DE00123');
+    expect(r).toContain('order.mailed');
+    expect(r).not.toContain('einkauf@kunde.de');
+    expect(r).not.toContain('Vinyas');
   });
 });

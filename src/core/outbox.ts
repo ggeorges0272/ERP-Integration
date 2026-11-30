@@ -1,4 +1,4 @@
-import { DB } from './db';
+import { DB, getSetting, setSetting } from './db';
 
 export type OutboxType = 'create_supplier' | 'create_article' | 'create_contact' | 'stock_delta' | 'supplier_invoice';
 
@@ -66,4 +66,41 @@ export function outboxSummary(db: DB): { pending: number; failed: number; entrie
 
 export function sqlTime(d: Date): string {
   return d.toISOString().replace('T', ' ').slice(0, 19);
+}
+
+/**
+ * Nach dem Einspielen einer Sicherung können offene Aufträge schon übertragen worden sein
+ * (z. B. ein Bestands-Delta). Bis jemand sie geprüft hat, wird nichts an SevDesk gesendet.
+ */
+export const OUTBOX_HOLD_KEY = 'outbox_hold_since';
+
+export function holdOutbox(db: DB, now = new Date()): void {
+  setSetting(db, OUTBOX_HOLD_KEY, sqlTime(now));
+}
+
+export function outboxHeldSince(db: DB): string | undefined {
+  return getSetting(db, OUTBOX_HOLD_KEY) || undefined;
+}
+
+/**
+ * Hebt die Sperre auf. Mit `discard` werden die offenen Aufträge als fehlgeschlagen markiert,
+ * statt sie zu senden (sie lassen sich später gezielt erneut versuchen).
+ */
+export function releaseOutboxHold(db: DB, discard: boolean): number {
+  let changed = 0;
+  db.transaction(() => {
+    if (discard) {
+      const msg = 'Nach Wiederherstellung verworfen – vor erneutem Versuch in SevDesk prüfen, ob schon übertragen';
+      const invoices = db
+        .prepare(`SELECT payload FROM sync_outbox WHERE status = 'pending' AND type = 'supplier_invoice'`)
+        .all() as { payload: string }[];
+      for (const { payload } of invoices) {
+        const { invoiceId } = JSON.parse(payload);
+        db.prepare(`UPDATE supplier_invoices SET status = 'failed', error = ? WHERE id = ?`).run(msg, invoiceId);
+      }
+      changed = db.prepare(`UPDATE sync_outbox SET status = 'failed', last_error = ? WHERE status = 'pending'`).run(msg).changes;
+    }
+    setSetting(db, OUTBOX_HOLD_KEY, '');
+  })();
+  return changed;
 }

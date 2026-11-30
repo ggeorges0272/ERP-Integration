@@ -54,7 +54,7 @@ Projektaufbau:
 - **Log:** `<Datenordner>/logs/erp.log` (rotiert bei 5 MB, 5 Dateien). Token, Passwörter und Lizenzschlüssel werden geschwärzt.
 - **Debug-Modus:** Start mit `--debug` oder Umgebungsvariable `ERP_DEBUG=1` – ausführliches Log (jeder Aufruf, jede SevDesk-Anfrage mit Dauer) und Entwicklerwerkzeuge. `Strg+Umschalt+I` öffnet die Entwicklerwerkzeuge jederzeit.
 - **Diagnosebericht:** Einstellungen › Datensicherung & Support › „Diagnosebericht speichern“. Enthält Versionen, Schema, Lizenzstatus, Zählerstände, Warteschlange, letzte Ereignisse und Logzeilen – keine Geschäftsdaten, keine Geheimnisse.
-- **Sicherungen:** `<Datenordner>/sicherungen` (oder eigener Ordner), täglich beim Start, vor jeder Migration und auf Knopfdruck; die letzten 30 bleiben. Wiederherstellen sichert vorher den aktuellen Stand und startet die App neu.
+- **Sicherungen:** `<Datenordner>/sicherungen` (oder eigener Ordner), täglich beim Start, vor jeder Migration und auf Knopfdruck; die letzten 30 bleiben. Wiederherstellen sichert vorher den aktuellen Stand und startet die App neu. Enthält die Sicherung noch offene Übertragungen, bleibt die Übertragung zu SevDesk angehalten, bis sie unter „Synchronisation“ freigegeben oder verworfen werden (sonst könnten z. B. Bestandsänderungen doppelt gebucht werden).
 - **Neuere Datenbank:** Eine Datenbank aus einer neueren Programmversion wird nicht geöffnet (Schutz vor Beschädigung beim Zurückspringen auf eine alte Version).
 
 ## Lizenzen (Hersteller)

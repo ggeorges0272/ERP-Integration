@@ -5,7 +5,7 @@ import { basename, join, resolve, sep } from 'node:path';
 import { getSetting, openDatabase, setSetting, DB } from '../core/db';
 import { ErpService, IPC_METHODS, TokenStore } from '../core/service';
 import { createFileLogger, getLogger, setLogger } from '../core/logger';
-import { checkBackupFile, createBackup, dailyBackupIfDue, listBackups } from '../core/backup';
+import { backupDirFor, createBackup, dailyBackupIfDue, finishRestore, listBackups, stageRestore } from '../core/backup';
 import { diagnosticReport } from '../core/diagnostics';
 
 /** Debug-Modus: Start mit --debug oder ERP_DEBUG=1 – ausführliches Log und Entwicklerwerkzeuge. */
@@ -100,7 +100,7 @@ app.whenReady().then(() => {
   });
   mkdirSync(join(dataDir, 'belege'), { recursive: true });
   const dbFile = join(dataDir, 'erp.sqlite');
-  const backupDir = (d: DB) => getSetting(d, 'backup_dir') || join(dataDir, 'sicherungen');
+  const backupDir = (d: DB) => backupDirFor(d, dataDir);
   let db: DB;
   try {
     // Vor jeder Schemaänderung (= nach einem Update) eine Sicherung ziehen.
@@ -121,7 +121,10 @@ app.whenReady().then(() => {
   } catch (e) {
     log.error('backup', 'Tägliche Sicherung fehlgeschlagen', e);
   }
-  service = new ErpService(db, createTokenStore(db), undefined, { smtpPassword: createTokenStore(db, 'smtp_password') });
+  service = new ErpService(db, createTokenStore(db), undefined, {
+    smtpPassword: createTokenStore(db, 'smtp_password'),
+    app: { version: app.getVersion(), debug: DEBUG, dataDir, logFile: log.file },
+  });
 
   ipcMain.handle('erp:call', async (_e, method: string, args: unknown[]) => {
     if (!(IPC_METHODS as readonly string[]).includes(method)) throw new Error(`Unbekannte Funktion ${method}`);
@@ -145,23 +148,15 @@ app.whenReady().then(() => {
   });
 
   // --- Datensicherung, Diagnose ---------------------------------------------------------
-  ipcMain.handle('erp:appInfo', () => ({ version: app.getVersion(), debug: DEBUG, dataDir, logFile: log.file }));
-  ipcMain.handle('erp:backups', () => {
-    const dir = backupDir(service.db);
-    return { dir, custom: !!getSetting(service.db, 'backup_dir'), backups: listBackups(dir) };
-  });
-  ipcMain.handle('erp:createBackup', () => createBackup(service.db, backupDir(service.db), 'manuell'));
+  // Liste, „Jetzt sichern“ und Programminfo laufen über IPC_METHODS (ErpService). Hier nur, was
+  // native Dialoge, den Dateimanager oder einen Neustart braucht.
   ipcMain.handle('erp:openBackupDir', () => {
     const dir = backupDir(service.db);
     mkdirSync(dir, { recursive: true });
     return shell.openPath(dir);
   });
   ipcMain.handle('erp:openLogDir', () => shell.openPath(join(dataDir, 'logs')));
-  ipcMain.handle('erp:chooseBackupDir', async (e, reset?: boolean) => {
-    if (reset) {
-      setSetting(service.db, 'backup_dir', '');
-      return backupDir(service.db);
-    }
+  ipcMain.handle('erp:chooseBackupDir', async (e) => {
     const win = BrowserWindow.fromWebContents(e.sender) ?? undefined;
     const res = await dialog.showOpenDialog(win!, { title: 'Ordner für Sicherungen wählen (z. B. NAS)', properties: ['openDirectory', 'createDirectory'] });
     if (res.canceled || !res.filePaths[0]) return null;
@@ -184,21 +179,34 @@ app.whenReady().then(() => {
       if (res.canceled || !res.filePaths[0]) return false;
       file = res.filePaths[0];
     }
-    checkBackupFile(file);
+    // Erst eine geprüfte Kopie neben die Datenbank legen: die Sicherung „vor Wiederherstellung“
+    // räumt alte Sicherungen auf und könnte sonst genau die gewählte Quelle löschen.
+    const staged = stageRestore(file, dbFile);
     const answer = await dialog.showMessageBox(win!, {
       type: 'warning', buttons: ['Wiederherstellen', 'Abbrechen'], defaultId: 1, cancelId: 1,
       title: 'Sicherung wiederherstellen',
       message: `Den aktuellen Datenstand durch die Sicherung „${basename(file)}“ ersetzen?`,
-      detail: 'Der aktuelle Stand wird vorher selbst gesichert. Die App startet danach neu. Änderungen, die seitdem an SevDesk übertragen wurden, bleiben in SevDesk erhalten.',
+      detail: 'Der aktuelle Stand wird vorher selbst gesichert. Die App startet danach neu. Änderungen, die seitdem an SevDesk übertragen wurden, bleiben in SevDesk erhalten. Offene Übertragungen aus der Sicherung werden angehalten, bis du sie unter „Synchronisation“ freigibst oder verwirfst.',
     });
-    if (answer.response !== 0) return false;
-    const dir = backupDir(service.db);
-    createBackup(service.db, dir, 'vor-wiederherstellung');
+    if (answer.response !== 0) {
+      rmSync(staged, { force: true });
+      return false;
+    }
+    try {
+      createBackup(service.db, backupDir(service.db), 'vor-wiederherstellung');
+    } catch (err) {
+      rmSync(staged, { force: true });
+      throw err;
+    }
     if (syncTimer) clearInterval(syncTimer);
     service.db.close();
-    for (const ext of ['-wal', '-shm']) rmSync(dbFile + ext, { force: true });
-    copyFileSync(file, dbFile);
-    log.info('backup', 'Sicherung wiederhergestellt, Neustart', { file });
+    try {
+      const { pending } = finishRestore(staged, dbFile);
+      log.info('backup', 'Sicherung wiederhergestellt, Neustart', { file, pending });
+    } catch (err) {
+      log.error('backup', 'Wiederherstellung fehlgeschlagen', err);
+      dialog.showErrorBox('Wiederherstellung fehlgeschlagen', `${(err as Error).message}\n\nDie App startet neu.`);
+    }
     app.relaunch();
     app.exit(0);
     return true;

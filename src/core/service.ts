@@ -8,7 +8,8 @@ import * as mail from './mail';
 import * as dn from './deliveryNotes';
 import * as ts from './timesheets';
 import { extractPdfLines, matchSupplier, parseQuoteText } from './quoteParser';
-import { outboxSummary, retryFailed } from './outbox';
+import { outboxHeldSince, outboxSummary, releaseOutboxHold, retryFailed } from './outbox';
+import { backupDirFor, createBackup, listBackups } from './backup';
 import {
   companyKeysFromSevdesk,
   contactCategories,
@@ -86,6 +87,16 @@ export interface SyncStatus {
   lastError?: string;
   pending: number;
   failed: number;
+  /** Seit wann die Übertragung angehalten ist (nach Wiederherstellung einer Sicherung). */
+  heldSince?: string;
+}
+
+/** Programminfo für die Oberfläche (setzt der Hauptprozess). */
+export interface AppInfo {
+  version: string;
+  debug: boolean;
+  dataDir: string;
+  logFile: string;
 }
 
 /**
@@ -101,7 +112,7 @@ export class ErpService {
     readonly db: DB,
     private readonly tokens: TokenStore,
     private readonly fetchFn?: FetchLike,
-    private readonly options: { smtpPassword?: TokenStore; mailer?: mail.Mailer } = {},
+    private readonly options: { smtpPassword?: TokenStore; mailer?: mail.Mailer; app?: AppInfo } = {},
   ) {}
 
   // --- Einstellungen & Lizenz -------------------------------------------------
@@ -471,7 +482,7 @@ export class ErpService {
       const pull = await pullFromSevdesk(this.db, client);
       await pj.refreshOpenProjects(this.db, client);
       this.lastResult =
-        `${push.processed} übertragen, ${push.failed} Fehler · ` +
+        (push.held ? 'Übertragung angehalten (Sicherung eingespielt) · ' : `${push.processed} übertragen, ${push.failed} Fehler · `) +
         `${pull.suppliers.created + pull.suppliers.updated} Lieferanten, ${pull.articles.created + pull.articles.updated} Artikel, ${pull.contacts} Kontakte abgeglichen` +
         (pull.suppliers.removed + pull.articles.removed
           ? `, ${pull.suppliers.removed + pull.articles.removed} in SevDesk gelöscht`
@@ -493,7 +504,7 @@ export class ErpService {
     this.syncing = true;
     pushToSevdesk(this.db, this.client())
       .then((r) => {
-        this.lastResult = `${r.processed} übertragen, ${r.failed} Fehler`;
+        this.lastResult = r.held ? 'Übertragung angehalten (Sicherung eingespielt)' : `${r.processed} übertragen, ${r.failed} Fehler`;
         this.lastError = undefined;
       })
       .catch((e) => {
@@ -512,8 +523,40 @@ export class ErpService {
       lastError: this.lastError,
       pending: o.pending,
       failed: o.failed,
+      heldSince: outboxHeldSince(this.db),
     };
   }
+
+  /** Nach einer Wiederherstellung: offene Aufträge senden (`discard=false`) oder verwerfen. */
+  releaseOutboxHold = (discard: boolean) => {
+    const n = releaseOutboxHold(this.db, discard);
+    getLogger().info('sync', discard ? `Übertragung freigegeben, ${n} offene Aufträge verworfen` : 'Übertragung freigegeben');
+    if (!discard) this.kickPush();
+    return n;
+  };
+
+  // --- Datensicherung ----------------------------------------------------------
+  appInfo(): AppInfo {
+    if (!this.options.app) throw new Error('Programminfo nicht verfügbar');
+    return this.options.app;
+  }
+
+  backupDir(): string {
+    return backupDirFor(this.db, this.appInfo().dataDir);
+  }
+
+  backups() {
+    const dir = this.backupDir();
+    return { dir, custom: !!getSetting(this.db, 'backup_dir'), backups: listBackups(dir) };
+  }
+
+  createBackup = () => createBackup(this.db, this.backupDir(), 'manuell');
+
+  /** Zurück zum Standardordner für Sicherungen. */
+  resetBackupDir = () => {
+    setSetting(this.db, 'backup_dir', '');
+    return this.backupDir();
+  };
 
   outbox = () => outboxSummary(this.db).entries;
   retryFailed = () => retryFailed(this.db);
@@ -534,5 +577,6 @@ export const IPC_METHODS = [
   'listDeliveryNotes', 'getDeliveryNote', 'createDeliveryNote', 'updateDeliveryNote', 'deleteDeliveryDraft', 'issueDeliveryNote',
   'cancelDeliveryNote', 'deliveryDefaults', 'nextDeliveryNumber', 'setNextDeliveryNumber', 'deliverySourcePositions',
   'recordConfirmation', 'deliverySchedule', 'orderMail', 'sendOrderMail', 'setSmtpPassword', 'sendTestMail', 'receiveGoods', 'listInvoices', 'recordInvoice', 'resolveUnclearInvoice',
-  'syncNow', 'syncStatus', 'outbox', 'retryFailed', 'recentEvents',
+  'syncNow', 'syncStatus', 'outbox', 'retryFailed', 'releaseOutboxHold', 'recentEvents',
+  'appInfo', 'backups', 'createBackup', 'resetBackupDir',
 ] as const satisfies readonly (keyof ErpService)[];

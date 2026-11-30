@@ -16,11 +16,8 @@ interface ErpBridge {
   pickOrderLogo(): Promise<string | null>;
   clearOrderLogo(): Promise<boolean>;
   previewOrderPdf(orderId: number | null): Promise<boolean>;
-  appInfo(): Promise<{ version: string; debug: boolean; dataDir: string; logFile: string }>;
-  backups(): Promise<{ dir: string; custom: boolean; backups: { name: string; created: string; reason: string; size: number }[] }>;
-  createBackup(): Promise<any>;
   openBackupDir(): Promise<string>;
-  chooseBackupDir(reset?: boolean): Promise<string | null>;
+  chooseBackupDir(): Promise<string | null>;
   restoreBackup(name: string | null): Promise<boolean>;
   saveDiagnostics(): Promise<string | null>;
   openLogDir(): Promise<string>;
@@ -172,8 +169,9 @@ async function refreshFooter() {
       ? `Fehler: ${sync.lastError}`
       : `Letzter Abgleich: ${sync.lastPullAt ? new Date(sync.lastPullAt).toLocaleString('de-DE') : 'noch nie'}` +
         (sync.pending ? ` · ${sync.pending} offen` : '') +
+        (sync.heldSince ? ' · Übertragung angehalten' : '') +
         (sync.failed ? ` · ${sync.failed} Fehler` : '');
-  s.classList.toggle('error', Boolean(sync.lastError || sync.failed));
+  s.classList.toggle('error', Boolean(sync.lastError || sync.failed || sync.heldSince));
   const l = document.getElementById('license-status')!;
   l.textContent = lic.message;
   l.classList.toggle('error', !lic.canWrite);
@@ -1482,6 +1480,14 @@ async function syncView() {
   const [status, outbox, events] = await Promise.all([api.call('syncStatus'), api.call<any[]>('outbox'), api.call<any[]>('recentEvents')]);
   return h('div', {},
     h('h1', {}, 'Synchronisation'),
+    status.heldSince && h('div', { class: 'notice warn' },
+      h('strong', {}, 'Übertragung zu SevDesk angehalten. '),
+      `Seit ${new Date(status.heldSince.replace(' ', 'T') + 'Z').toLocaleString('de-DE')} ist eine Sicherung eingespielt. `,
+      'Die offenen Vorgänge unten stammen aus der Sicherung und wurden eventuell schon übertragen – vor allem Bestandsänderungen würden sonst doppelt gebucht. ',
+      'Bitte in SevDesk prüfen und dann entscheiden.',
+      h('div', { class: 'toolbar mt' },
+        h('button', { onclick: async () => { if ((await run(() => api.call('releaseOutboxHold', false), 'Übertragung freigegeben')) !== undefined) go('sync'); } }, 'Offene Vorgänge senden'),
+        h('button', { class: 'secondary', onclick: async () => { if ((await run(() => api.call('releaseOutboxHold', true), 'Offene Vorgänge verworfen')) !== undefined) go('sync'); } }, 'Offene Vorgänge verwerfen'))),
     h('div', { class: 'card' },
       h('p', {}, status.lastResult ?? 'Noch kein Abgleich in dieser Sitzung.'),
       status.lastError && h('p', { class: 'error' }, status.lastError),
@@ -1531,7 +1537,10 @@ const REASON: Record<string, string> = { taeglich: 'täglich', manuell: 'manuell
 
 /** Datensicherung, Diagnosebericht und Programminfo. */
 async function maintenanceCard() {
-  const [info, b] = await Promise.all([api.appInfo(), api.backups()]);
+  const [info, b] = await Promise.all([
+    api.call<{ version: string; debug: boolean; dataDir: string }>('appInfo'),
+    api.call<{ dir: string; custom: boolean; backups: { name: string; created: string; reason: string; size: number }[] }>('backups'),
+  ]);
   const size = (n: number) => `${(n / 1024 / 1024).toLocaleString('de-DE', { maximumFractionDigits: 1 })} MB`;
   const when = (iso: string) => `${deDate(iso.slice(0, 10))} ${iso.slice(11, 16)}`;
   const list = b.backups.length
@@ -1545,13 +1554,13 @@ async function maintenanceCard() {
     list,
     b.backups.length > 10 && h('p', { class: 'muted small' }, `… und ${b.backups.length - 10} ältere im Sicherungsordner.`),
     h('div', { class: 'toolbar mt' },
-      h('button', { class: 'secondary', onclick: async () => { if (await run(() => api.createBackup(), 'Sicherung erstellt')) go('settings'); } }, 'Jetzt sichern'),
+      h('button', { class: 'secondary', onclick: async () => { if (await run(() => api.call('createBackup'), 'Sicherung erstellt')) go('settings'); } }, 'Jetzt sichern'),
       h('button', { class: 'secondary', onclick: () => run(() => api.openBackupDir()) }, 'Ordner öffnen'),
       h('button', { class: 'secondary', onclick: async () => { if (await run(() => api.chooseBackupDir(), 'Sicherungsordner geändert')) go('settings'); } }, 'Anderen Ordner wählen …'),
-      b.custom && h('button', { class: 'secondary', onclick: async () => { if (await run(() => api.chooseBackupDir(true), 'Standardordner wieder aktiv')) go('settings'); } }, 'Standardordner'),
+      b.custom && h('button', { class: 'secondary', onclick: async () => { if (await run(() => api.call('resetBackupDir'), 'Standardordner wieder aktiv')) go('settings'); } }, 'Standardordner'),
       h('button', { class: 'secondary', onclick: () => run(() => api.restoreBackup(null)) }, 'Aus Datei wiederherstellen …')),
     h('h3', {}, 'Support'),
-    h('p', { class: 'muted small' }, 'Bei einem Problem den Diagnosebericht speichern und an den Support schicken. Er enthält Versionen, Fehlermeldungen und das Protokoll, aber keine Geschäftsdaten und keine Passwörter.'),
+    h('p', { class: 'muted small' }, 'Bei einem Problem den Diagnosebericht speichern und an den Support schicken. Er enthält Versionen, Zähler, Fehlermeldungen und das Protokoll, aber keine Passwörter, keine Stammdatenlisten und keine Belege.'),
     h('div', { class: 'toolbar' },
       h('button', { class: 'secondary', onclick: () => run(() => api.saveDiagnostics(), 'Diagnosebericht gespeichert') }, 'Diagnosebericht speichern'),
       h('button', { class: 'secondary', onclick: () => run(() => api.openLogDir()) }, 'Logordner öffnen'),
