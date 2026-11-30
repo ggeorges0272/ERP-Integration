@@ -258,6 +258,23 @@ const MIGRATIONS: string[] = [
   ALTER TABLE purchase_orders ADD COLUMN project_id INTEGER REFERENCES projects(id);
   ALTER TABLE supplier_invoices ADD COLUMN project_id INTEGER REFERENCES projects(id);
   `,
+  // 8: Auftragsbestätigung des Lieferanten und Liefertermine mit Verlauf der Terminänderungen.
+  `
+  ALTER TABLE purchase_orders ADD COLUMN confirmation_number TEXT;
+  ALTER TABLE purchase_orders ADD COLUMN confirmation_date TEXT;
+  ALTER TABLE purchase_orders ADD COLUMN confirmation_file TEXT;
+  ALTER TABLE purchase_orders ADD COLUMN confirmed_date TEXT;
+  CREATE TABLE order_date_changes (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    order_id INTEGER NOT NULL REFERENCES purchase_orders(id) ON DELETE CASCADE,
+    old_date TEXT,
+    new_date TEXT,
+    reason TEXT,
+    changed_on TEXT NOT NULL,
+    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+  );
+  CREATE INDEX idx_order_date_changes ON order_date_changes(order_id);
+  `,
 ];
 
 export function openDatabase(file: string): DB {

@@ -132,6 +132,9 @@ app.whenReady().then(() => {
 
   ipcMain.handle('erp:pickQuoteFile', (e) => pickAndCopy(e, 'Angebot des Lieferanten wählen', 'angebote', QUOTE_EXT));
 
+  ipcMain.handle('erp:pickConfirmationFile', (e) =>
+    pickAndCopy(e, 'Auftragsbestätigung des Lieferanten wählen', 'auftragsbestaetigungen', QUOTE_EXT));
+
   ipcMain.handle('erp:attachQuote', async (e, orderId: number) => {
     const file = await pickAndCopy(e, 'Angebot des Lieferanten wählen', 'angebote', QUOTE_EXT);
     return file ? service.attachQuote(orderId, file) : null;

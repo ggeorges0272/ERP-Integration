@@ -1,5 +1,6 @@
 import { DB, getSetting, logEvent, setSetting } from './db';
 import { round, SevdeskClient, SevdeskSalesDocument } from './sevdesk/client';
+import { deliveryInfo, DeliveryInfo } from './schedule';
 
 /**
  * Projekte = Kundenaufträge mit Nachkalkulation.
@@ -63,7 +64,7 @@ export interface ProjectListItem extends Project {
   figures: ProjectFigures;
 }
 
-export interface ProjectOrder {
+export interface ProjectOrder extends DeliveryInfo {
   id: number;
   number: string;
   status: string;
@@ -494,11 +495,13 @@ export function getProject(db: DB, id: number): ProjectDetail {
     orders: db
       .prepare(
         `SELECT o.id, o.number, o.status, o.order_date, s.name AS supplier_name,
+           o.expected_date, o.delivery_time, o.confirmation_number, o.confirmation_date, o.confirmed_date,
            COALESCE((SELECT SUM(quantity * unit_price_net) FROM purchase_order_lines WHERE order_id = o.id), 0) AS total_net,
            COALESCE((SELECT SUM(sum_net) FROM supplier_invoices WHERE order_id = o.id), 0) AS invoiced_net
          FROM purchase_orders o JOIN suppliers s ON s.id = o.supplier_id WHERE o.project_id = ? ORDER BY o.id`,
       )
-      .all(id) as ProjectOrder[],
+      .all(id)
+      .map((o: any) => ({ ...o, ...deliveryInfo(o) })) as ProjectOrder[],
     supplierInvoices: db
       .prepare(
         `SELECT i.id, i.invoice_number, i.invoice_date, i.sum_net, s.name AS supplier_name, o.number AS order_number

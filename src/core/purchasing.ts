@@ -35,6 +35,20 @@ export interface PurchaseOrder {
   delivery_terms: string | null;
   payment_terms: string | null;
   project_id: number | null;
+  /** Auftragsbestätigung (AB) des Lieferanten. */
+  confirmation_number: string | null;
+  confirmation_date: string | null;
+  confirmation_file: string | null;
+  /** Vom Lieferanten bestätigter Liefertermin; hat Vorrang vor dem Wunschtermin (expected_date). */
+  confirmed_date: string | null;
+}
+
+export interface OrderDateChange {
+  id: number;
+  old_date: string | null;
+  new_date: string | null;
+  reason: string | null;
+  changed_on: string;
 }
 
 export interface PurchaseOrderLine {
@@ -112,6 +126,8 @@ export interface OrderDetail extends PurchaseOrder {
   totals: OrderTotals;
   receipts: { id: number; receipt_date: string; delivery_note: string | null }[];
   invoices: SupplierInvoice[];
+  /** Verschiebungen des bestätigten Liefertermins, älteste zuerst. */
+  date_changes: OrderDateChange[];
 }
 
 export interface OrderListItem extends PurchaseOrder {
@@ -361,6 +377,9 @@ export function getOrder(db: DB, id: number): OrderDetail {
     totals: computeTotals(lines),
     receipts,
     invoices,
+    date_changes: db
+      .prepare('SELECT id, old_date, new_date, reason, changed_on FROM order_date_changes WHERE order_id = ? ORDER BY id')
+      .all(id) as OrderDateChange[],
   };
 }
 

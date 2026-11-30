@@ -2,6 +2,7 @@ import { DB, getSetting, setSetting } from './db';
 import * as md from './masterdata';
 import * as po from './purchasing';
 import * as pj from './projects';
+import * as sc from './schedule';
 import { outboxSummary, retryFailed } from './outbox';
 import {
   companyKeysFromSevdesk,
@@ -178,7 +179,10 @@ export class ErpService {
 
   // --- Einkauf ----------------------------------------------------------------
   listOrders = (filter?: { status?: po.OrderStatus }) => po.listOrders(this.db, filter);
-  getOrder = (id: number) => po.getOrder(this.db, id);
+  getOrder = (id: number) => {
+    const o = po.getOrder(this.db, id);
+    return { ...o, delivery: sc.deliveryInfo(o) };
+  };
   createOrder = (input: po.OrderInput) => (this.requireWrite(), po.createOrder(this.db, input));
   updateOrder = (id: number, input: po.OrderInput) => po.updateOrder(this.db, id, input);
   deleteDraft = (id: number) => (po.deleteDraft(this.db, id), true);
@@ -230,6 +234,8 @@ export class ErpService {
   nextOrderNumber = () => po.peekNextOrderNumber(this.db);
   setNextOrderNumber = (next: number) => po.setNextOrderNumber(this.db, next);
   attachQuote = (id: number, file: string) => po.attachQuote(this.db, id, file);
+  recordConfirmation = (id: number, input: sc.ConfirmationInput) => sc.recordConfirmation(this.db, id, input);
+  deliverySchedule = () => sc.deliverySchedule(this.db);
 
   /** Ansprechpartner (Personen) eines Lieferanten aus SevDesk, für „z. Hd.“. */
   supplierContactPersons(supplierId: number): string[] {
@@ -262,9 +268,10 @@ export class ErpService {
       quote_date: new Date().toISOString().slice(0, 10), quote_file: null, contact_person: 'Herr Max Muster',
       our_customer_number: '10001', delivery_time: 'KW 10', delivery_address: null, shipping_method: 'Spedition',
       delivery_terms: null, payment_terms: '30 Tage netto', project_id: null,
+      confirmation_number: null, confirmation_date: null, confirmation_file: null, confirmed_date: null,
       supplier: { id: 0, sevdesk_id: null, name: 'Beispiel Lieferant GmbH', customer_number: null, email: null, street: 'Musterweg 1',
         zip: '12345', city: 'Musterstadt', country: 'Deutschland', deleted_in_sevdesk: 0 },
-      supplier_number: 'L-1000', lines, totals: po.computeTotals(lines), receipts: [], invoices: [],
+      supplier_number: 'L-1000', lines, totals: po.computeTotals(lines), receipts: [], invoices: [], date_changes: [],
     });
   }
 
@@ -392,6 +399,6 @@ export const IPC_METHODS = [
   'setInvoiceProject', 'addProjectCost', 'deleteProjectCost', 'projectDocuments', 'linkProjectDocument', 'unlinkProjectDocument',
   'setProjectDocumentCounts',
   'listOrders', 'getOrder', 'orderDefaults', 'nextOrderNumber', 'setNextOrderNumber', 'orderLogoPreview', 'supplierContactPersons', 'createOrder', 'updateOrder', 'deleteDraft', 'placeOrder', 'cancelOrder',
-  'receiveGoods', 'listInvoices', 'recordInvoice', 'resolveUnclearInvoice',
+  'recordConfirmation', 'deliverySchedule', 'receiveGoods', 'listInvoices', 'recordInvoice', 'resolveUnclearInvoice',
   'syncNow', 'syncStatus', 'outbox', 'retryFailed', 'recentEvents',
 ] as const satisfies readonly (keyof ErpService)[];
