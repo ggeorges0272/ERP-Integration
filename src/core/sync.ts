@@ -1,6 +1,6 @@
 import { DB, getSetting, logEvent, setSetting } from './db';
 import { Article, getArticle, getSupplier } from './masterdata';
-import { dueEntries, markDone, markFailedAttempt, OutboxEntry } from './outbox';
+import { dueEntries, enqueue, markDone, markFailedAttempt, OutboxEntry } from './outbox';
 import { getInvoice } from './purchasing';
 import {
   contactDisplayName,
@@ -137,12 +137,15 @@ export async function pullFromSevdesk(db: DB, client: SevdeskClient): Promise<Pu
     }[]);
   const suppliersBefore = linkedBefore('suppliers');
   const articlesBefore = linkedBefore('articles');
-  const [allContacts, parts, categories, details] = await Promise.all([
+  // Kategorien und Länder dienen der Anzeige und den Auswahllisten; ein Fehler hier soll den Abgleich nicht verhindern.
+  const [categories, countryList] = await Promise.all([
+    client.listContactCategories().catch(() => [] as SevdeskCategory[]),
+    client.listCountries().catch(() => null),
+  ]);
+  const [allContacts, parts, details] = await Promise.all([
     client.listContacts(),
     client.listParts(),
-    // Nur für die Anzeige; ein Fehler hier soll den Abgleich nicht verhindern.
-    client.listContactCategories().catch(() => [] as SevdeskCategory[]),
-    loadContactDetails(client),
+    loadContactDetails(client, countryList),
   ]);
   const contacts = allContacts.filter((c) => String(c.category?.id) === String(SUPPLIER_CATEGORY_ID));
   const result: PullResult = {
@@ -164,6 +167,12 @@ export async function pullFromSevdesk(db: DB, client: SevdeskClient): Promise<Pu
         );
         result.suppliers.updated++;
       } else {
+        const pendingContact = findPendingContact(db, c.description);
+        if (pendingContact?.supplierId) {
+          linkContact(db, pendingContact.contactId, pendingContact.supplierId, String(c.id));
+          result.suppliers.updated++;
+          continue;
+        }
         const pending = findInflightCreate(db, 'create_supplier', c.description);
         if (pending) {
           linkSupplier(db, pending.localId, String(c.id));
@@ -238,6 +247,12 @@ export async function pullFromSevdesk(db: DB, client: SevdeskClient): Promise<Pu
     result.articles.removed = markRemoved('articles', articlesBefore, new Set(parts.map((p) => String(p.id))));
 
     result.contacts = mirrorContacts(db, allContacts, categories, details);
+    if (categories.length) {
+      setSetting(db, 'contact_categories', JSON.stringify(categories.map((c) => ({ id: String(c.id), name: c.name }))));
+    }
+    if (countryList?.length) {
+      setSetting(db, 'countries', JSON.stringify(countryList.map((c) => ({ id: String(c.id), name: c.name }))));
+    }
 
     setSetting(db, 'last_pull_at', new Date().toISOString());
     logEvent(db, 'sync.pull', 'Abgleich mit SevDesk', result);
@@ -308,6 +323,8 @@ async function processEntry(
       linkSupplier(db, s.id, String(created.id));
       return;
     }
+    case 'create_contact':
+      return processCreateContact(db, client, entry);
     case 'create_article': {
       const a = getArticle(db, payload.articleId);
       if (a.sevdesk_id) return;
@@ -452,6 +469,8 @@ function mirrorContacts(
   for (const c of contacts) {
     const id = String(c.id);
     seen.add(id);
+    const pending = findPendingContact(db, c.description);
+    if (pending) linkContact(db, pending.contactId, pending.supplierId, id);
     const categoryId = c.category?.id != null ? String(c.category.id) : null;
     upsert.run({
       sevdesk_id: id,
@@ -471,7 +490,7 @@ function mirrorContacts(
     }
   }
   const mark = db.prepare(`UPDATE contacts SET deleted_in_sevdesk = 1, updated_at = datetime('now') WHERE id = ?`);
-  for (const row of db.prepare('SELECT id, sevdesk_id FROM contacts WHERE deleted_in_sevdesk = 0').all() as {
+  for (const row of db.prepare('SELECT id, sevdesk_id FROM contacts WHERE sevdesk_id IS NOT NULL AND deleted_in_sevdesk = 0').all() as {
     id: number;
     sevdesk_id: string;
   }[]) {
@@ -501,7 +520,10 @@ const EMPTY_DETAILS: ContactDetails = {
  * Adressen und Kommunikationswege liegen in SevDesk in eigenen Tabellen. Liefert null, wenn sie nicht
  * abgerufen werden konnten – dann bleiben die gespeicherten Werte unverändert.
  */
-async function loadContactDetails(client: SevdeskClient): Promise<Map<string, ContactDetails> | null> {
+async function loadContactDetails(
+  client: SevdeskClient,
+  countryList: { id: string; name: string }[] | null,
+): Promise<Map<string, ContactDetails> | null> {
   let addresses: SevdeskContactAddress[];
   let ways: SevdeskCommunicationWay[];
   try {
@@ -509,7 +531,6 @@ async function loadContactDetails(client: SevdeskClient): Promise<Map<string, Co
   } catch {
     return null;
   }
-  const countryList = await client.listCountries().catch(() => null);
   const countries = new Map<string, string>((countryList ?? []).map((c) => [String(c.id), c.name]));
   const out = new Map<string, ContactDetails>();
   const get = (id: string) => {
@@ -539,4 +560,236 @@ async function loadContactDetails(client: SevdeskClient): Promise<Map<string, Co
     if (!d[key]) d[key] = w.value.trim();
   }
   return out;
+}
+
+export interface NewContactInput {
+  /** Organisation: name; Person: surename + familyname. */
+  name?: string;
+  surename?: string;
+  familyname?: string;
+  categoryId: string;
+  street?: string;
+  zip?: string;
+  city?: string;
+  countryId?: string;
+  email?: string;
+  phone?: string;
+  mobile?: string;
+  website?: string;
+  vatNumber?: string;
+}
+
+/** Kategorien aus dem letzten Abgleich (Standardkategorien, falls noch keiner lief). */
+export function contactCategories(db: DB): { id: string; name: string }[] {
+  const stored = getSetting(db, 'contact_categories');
+  if (stored) {
+    try {
+      return JSON.parse(stored);
+    } catch {
+      /* ignorieren */
+    }
+  }
+  return Object.entries(DEFAULT_CATEGORY_NAMES).map(([id, name]) => ({ id, name }));
+}
+
+export function countries(db: DB): { id: string; name: string }[] {
+  const stored = getSetting(db, 'countries');
+  if (stored) {
+    try {
+      return JSON.parse(stored);
+    } catch {
+      /* ignorieren */
+    }
+  }
+  return [{ id: '1', name: 'Deutschland' }];
+}
+
+/**
+ * Legt einen Kontakt lokal an und reiht die Übertragung an SevDesk ein (Outbox). Die eindeutige
+ * Referenz steht von Anfang an im Auftrag, damit eine Anlage mit verlorener Antwort beim nächsten
+ * Versuch oder Abgleich wiedererkannt wird und kein Duplikat entsteht.
+ */
+export function createContact(db: DB, input: NewContactInput): { contactId: number } {
+  const t = (v?: string) => v?.trim() || undefined;
+  const clean: NewContactInput = {
+    name: t(input.name),
+    surename: t(input.surename),
+    familyname: t(input.familyname),
+    categoryId: t(input.categoryId) ?? '',
+    street: t(input.street),
+    zip: t(input.zip),
+    city: t(input.city),
+    countryId: t(input.countryId) ?? '1',
+    email: t(input.email),
+    phone: t(input.phone),
+    mobile: t(input.mobile),
+    website: t(input.website),
+    vatNumber: t(input.vatNumber),
+  };
+  if (!clean.name && !clean.familyname) throw new Error('Bitte einen Firmennamen oder einen Nachnamen angeben');
+  if (clean.name) {
+    clean.surename = undefined;
+    clean.familyname = undefined;
+  }
+  if (!clean.categoryId) throw new Error('Bitte eine Kategorie wählen');
+
+  const hasAddress = !!(clean.street || clean.zip || clean.city);
+  const displayName = clean.name ?? [clean.surename, clean.familyname].filter(Boolean).join(' ');
+  const categoryName = contactCategories(db).find((c) => c.id === clean.categoryId)?.name ?? `Kategorie ${clean.categoryId}`;
+  const countryName = hasAddress ? countries(db).find((c) => c.id === clean.countryId)?.name ?? null : null;
+  return db.transaction(() => {
+    const contactId = Number(
+      db
+        .prepare(
+          `INSERT INTO contacts (name, category_id, category_name, is_person, street, zip, city, country,
+             email, phone, mobile, website, vat_number)
+           VALUES (@name, @category_id, @category_name, @is_person, @street, @zip, @city, @country,
+             @email, @phone, @mobile, @website, @vat_number)`,
+        )
+        .run({
+          name: displayName,
+          category_id: clean.categoryId,
+          category_name: categoryName,
+          is_person: clean.name ? 0 : 1,
+          street: clean.street ?? null,
+          zip: clean.zip ?? null,
+          city: clean.city ?? null,
+          country: countryName,
+          email: clean.email ?? null,
+          phone: clean.phone ?? null,
+          mobile: clean.mobile ?? null,
+          website: clean.website ?? null,
+          vat_number: clean.vatNumber ?? null,
+        }).lastInsertRowid,
+    );
+    let supplierId: number | undefined;
+    if (clean.categoryId === String(SUPPLIER_CATEGORY_ID)) {
+      supplierId = Number(
+        db
+          .prepare('INSERT INTO suppliers (name, email, street, zip, city, country) VALUES (?, ?, ?, ?, ?, ?)')
+          .run(displayName, clean.email ?? null, clean.street ?? null, clean.zip ?? null, clean.city ?? null, countryName)
+          .lastInsertRowid,
+      );
+    }
+    enqueue(db, 'create_contact', { contactId, supplierId, input: clean, ref: `ERP-REF-${randomUUID()}` });
+    logEvent(db, 'contact.created', `Kontakt „${displayName}“ angelegt, wird an SevDesk übertragen`, { contactId, supplierId });
+    return { contactId };
+  })();
+}
+
+/** Ordnet einen SevDesk-Kontakt dem lokal angelegten Kontakt (und ggf. Lieferanten) zu. */
+function linkContact(db: DB, contactId: number, supplierId: number | undefined, sevdeskId: string): void {
+  db.prepare('UPDATE contacts SET sevdesk_id = ? WHERE id = ? AND sevdesk_id IS NULL').run(sevdeskId, contactId);
+  if (supplierId) db.prepare('UPDATE suppliers SET sevdesk_id = ? WHERE id = ? AND sevdesk_id IS NULL').run(sevdeskId, supplierId);
+}
+
+/** Offener Kontakt-Auftrag, zu dem ein SevDesk-Kontakt anhand seiner Referenz gehört. */
+function findPendingContact(db: DB, ref: string | null | undefined): { contactId: number; supplierId?: number } | undefined {
+  if (!ref || !ref.startsWith('ERP-REF-')) return undefined;
+  const row = db
+    .prepare(`SELECT payload FROM sync_outbox WHERE type = 'create_contact' AND status != 'done' AND json_extract(payload, '$.ref') = ?`)
+    .get(ref) as { payload: string } | undefined;
+  if (!row) return undefined;
+  const p = JSON.parse(row.payload);
+  const local = db.prepare('SELECT sevdesk_id FROM contacts WHERE id = ?').get(p.contactId) as { sevdesk_id: string | null } | undefined;
+  if (!local || local.sevdesk_id) return undefined;
+  return { contactId: p.contactId, supplierId: p.supplierId };
+}
+
+/** Adresskategorie für neue Adressen: „Rechnungsadresse“, sonst die erste vorhandene. */
+async function addressCategoryId(client: SevdeskClient): Promise<string | undefined> {
+  const list = await client.listCategories('ContactAddress');
+  return (list.find((c) => /rechnung/i.test(c.name)) ?? list[0])?.id;
+}
+
+async function processCreateContact(db: DB, client: SevdeskClient, entry: OutboxEntry): Promise<void> {
+  let p = JSON.parse(entry.payload);
+  const save = () => db.prepare('UPDATE sync_outbox SET payload = ? WHERE id = ?').run(JSON.stringify(p), entry.id);
+  const input: NewContactInput = p.input;
+  const row = db.prepare('SELECT sevdesk_id FROM contacts WHERE id = ?').get(p.contactId) as { sevdesk_id: string | null } | undefined;
+  if (!row) return; // lokal gelöscht
+  let sevdeskId = row.sevdesk_id;
+
+  if (!sevdeskId && p.inflight) {
+    // Frühere Anlage mit verlorener Antwort? Anhand der eindeutigen Referenz suchen.
+    const existing = (await client.listContacts()).find(
+      (c) => c.description === p.ref && !db.prepare('SELECT 1 FROM contacts WHERE sevdesk_id = ?').get(String(c.id)),
+    );
+    if (existing) sevdeskId = String(existing.id);
+  }
+  if (!sevdeskId) {
+    p = { ...p, inflight: true };
+    save();
+    const created = await client.createContact({
+      name: input.name,
+      surename: input.surename,
+      familyname: input.familyname,
+      categoryId: input.categoryId,
+      vatNumber: input.vatNumber,
+      ref: p.ref,
+    });
+    sevdeskId = String(created.id);
+  }
+  linkContact(db, p.contactId, p.supplierId, sevdeskId);
+
+  // Adresse und Kommunikationswege; jeder erledigte Teil wird vermerkt, damit ein neuer Versuch ihn nicht doppelt anlegt.
+  p.done = p.done ?? {};
+  const warn = (what: string, err: unknown) => {
+    if (err instanceof SevdeskError && err.retryable) throw err;
+    logEvent(db, 'contact.warning', `${what} für Kontakt ${sevdeskId} nicht übernommen: ${(err as Error).message}`, { sevdeskId });
+  };
+  // Write-Ahead: p.sent[x] steht vor dem Senden fest. Ist es beim nächsten Versuch gesetzt, ohne dass
+  // p.done[x] folgte, ging evtl. nur die Antwort verloren → erst nachsehen, ob der Teil schon da ist.
+  p.sent = p.sent ?? {};
+  const markSent = (key: string) => {
+    p.sent[key] = true;
+    save();
+  };
+  const same = (a?: string | null, b?: string | null) => (a ?? '').trim().toLowerCase() === (b ?? '').trim().toLowerCase();
+  if ((input.street || input.zip || input.city) && !p.done.address) {
+    try {
+      const exists =
+        p.sent.address &&
+        (await client.listAddressesOf(sevdeskId)).some(
+          (a) => same(a.street, input.street) && same(a.zip, input.zip) && same(a.city, input.city),
+        );
+      if (!exists) {
+        const categoryId = await addressCategoryId(client);
+        markSent('address');
+        await client.createContactAddress(sevdeskId, {
+          street: input.street,
+          zip: input.zip,
+          city: input.city,
+          countryId: input.countryId ?? '1',
+          categoryId,
+        });
+      }
+    } catch (e) {
+      warn('Adresse', e);
+    }
+    p.done.address = true;
+    save();
+  }
+  const ways: [string, string | undefined][] = [
+    ['EMAIL', input.email],
+    ['PHONE', input.phone],
+    ['MOBILE', input.mobile],
+    ['WEB', input.website],
+  ];
+  for (const [type, value] of ways) {
+    if (!value || p.done[type]) continue;
+    try {
+      const exists =
+        p.sent[type] &&
+        (await client.listCommunicationWaysOf(sevdeskId)).some((w) => same(w.type, type) && same(w.value, value));
+      if (!exists) {
+        markSent(type);
+        await client.createCommunicationWay(sevdeskId, type, value);
+      }
+    } catch (e) {
+      warn(type, e);
+    }
+    p.done[type] = true;
+    save();
+  }
 }

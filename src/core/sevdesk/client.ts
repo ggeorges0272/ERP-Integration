@@ -211,6 +211,16 @@ export class SevdeskClient {
     return this.listAll<SevdeskContactAddress>('/ContactAddress');
   }
 
+  /** Adressen eines Kontakts. */
+  listAddressesOf(contactId: string): Promise<SevdeskContactAddress[]> {
+    return this.listAll<SevdeskContactAddress>('/ContactAddress', { 'contact[id]': contactId, 'contact[objectName]': 'Contact' });
+  }
+
+  /** Kommunikationswege eines Kontakts. */
+  listCommunicationWaysOf(contactId: string): Promise<SevdeskCommunicationWay[]> {
+    return this.listAll<SevdeskCommunicationWay>('/CommunicationWay', { 'contact[id]': contactId, 'contact[objectName]': 'Contact' });
+  }
+
   /** Alle E-Mail-Adressen, Telefonnummern und Webseiten aller Kontakte. */
   listCommunicationWays(): Promise<SevdeskCommunicationWay[]> {
     return this.listAll<SevdeskCommunicationWay>('/CommunicationWay');
@@ -223,7 +233,65 @@ export class SevdeskClient {
 
   /** Kontaktkategorien (Kunde, Lieferant, Partner, Interessent und eigene). */
   listContactCategories(): Promise<SevdeskCategory[]> {
-    return this.listAll<SevdeskCategory>('/Category', { objectType: 'Contact' });
+    return this.listCategories('Contact');
+  }
+
+  listCategories(objectType: string): Promise<SevdeskCategory[]> {
+    return this.listAll<SevdeskCategory>('/Category', { objectType });
+  }
+
+  /** Legt einen Kontakt beliebiger Kategorie an: Organisation (name) oder Person (surename/familyname). */
+  async createContact(input: {
+    name?: string;
+    surename?: string;
+    familyname?: string;
+    categoryId: string;
+    vatNumber?: string;
+    ref: string;
+  }): Promise<SevdeskContact> {
+    const json: Record<string, unknown> = {
+      description: input.ref,
+      category: { id: Number(input.categoryId), objectName: 'Category' },
+      status: 1000,
+    };
+    if (input.name) json.name = input.name;
+    else {
+      json.surename = input.surename ?? '';
+      json.familyname = input.familyname ?? '';
+    }
+    if (input.vatNumber) json.vatNumber = input.vatNumber;
+    const res = await this.request<{ objects: SevdeskContact }>('POST', '/Contact', { json });
+    return res.objects;
+  }
+
+  async createContactAddress(
+    contactId: string,
+    a: { street?: string; zip?: string; city?: string; countryId: string; categoryId?: string },
+  ): Promise<void> {
+    await this.request('POST', '/ContactAddress', {
+      json: {
+        contact: { id: Number(contactId), objectName: 'Contact' },
+        street: a.street ?? '',
+        zip: a.zip ?? '',
+        city: a.city ?? '',
+        country: { id: Number(a.countryId), objectName: 'StaticCountry' },
+        // Pflichtfeld laut API; gültige Werte aus /Category?objectType=ContactAddress.
+        category: a.categoryId ? { id: Number(a.categoryId), objectName: 'Category' } : null,
+      },
+    });
+  }
+
+  /** type: EMAIL, PHONE, MOBILE oder WEB; Schlüssel 2 = „Arbeit“. */
+  async createCommunicationWay(contactId: string, type: string, value: string): Promise<void> {
+    await this.request('POST', '/CommunicationWay', {
+      json: {
+        contact: { id: Number(contactId), objectName: 'Contact' },
+        type,
+        value,
+        key: { id: 2, objectName: 'CommunicationWayKey' },
+        main: true,
+      },
+    });
   }
 
   /** `ref` ist eine eindeutige Referenz, an der eine unbestätigte Anlage wiedererkannt wird. */

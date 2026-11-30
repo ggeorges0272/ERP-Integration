@@ -87,7 +87,6 @@ const views: Record<string, { label: string; render: View }> = {
   orders: { label: 'Bestellungen', render: ordersView },
   invoices: { label: 'Lieferantenrechnungen', render: invoicesView },
   articles: { label: 'Artikel & Lager', render: articlesView },
-  suppliers: { label: 'Lieferanten', render: suppliersView },
   contacts: { label: 'Kontakte', render: contactsView },
   sync: { label: 'Synchronisation', render: syncView },
   settings: { label: 'Einstellungen', render: settingsView },
@@ -203,7 +202,7 @@ function orderEditor(order: any | null, suppliers: any[], articles: any[]) {
   if (!order && !suppliers.some((s) => !s.deleted_in_sevdesk)) {
     return h('div', {}, h('h1', {}, 'Neue Bestellung'),
       h('p', {}, 'Es gibt noch keine Lieferanten. Synchronisiere mit SevDesk oder lege einen Lieferanten an.'),
-      h('button', { onclick: () => go('suppliers') }, 'Zu den Lieferanten'));
+      h('button', { onclick: () => go('contacts', { category: '2' }) }, 'Lieferant anlegen'));
   }
   const supplier = h('select', { name: 'supplier_id' }, suppliers.filter((s) => !s.deleted_in_sevdesk || order?.supplier_id === s.id)
     .map((s) => h('option', { value: s.id, selected: order?.supplier_id === s.id }, s.name + deletedHint(s))));
@@ -474,27 +473,33 @@ function otherArticlesTable(articles: any[]) {
 }
 
 // ---------------------------------------------------------------------------
-// Lieferanten
+// Kontakte (alle Kategorien; SevDesk ist führend)
 // ---------------------------------------------------------------------------
 
-// ---------------------------------------------------------------------------
-// Kontakte (alle Kategorien, nur lesend)
-// ---------------------------------------------------------------------------
-
-async function contactsView() {
-  const list = await api.call<any[]>('listContacts');
-  const categories = [...new Set(list.map((c) => c.category_name).filter(Boolean))].sort((a, b) => a.localeCompare(b, 'de'));
-  const category = h('select', {}, h('option', { value: '' }, 'Alle Kategorien'), categories.map((c) => h('option', { value: c }, c)));
+async function contactsView(params?: { category?: string }) {
+  const [list, categories, countries] = await Promise.all([
+    api.call<any[]>('listContacts'), api.call<any[]>('contactCategories'), api.call<any[]>('countries'),
+  ]);
+  // Reiter: alle Kategorien aus SevDesk, auch wenn es noch keinen Kontakt darin gibt.
+  let active = params?.category ?? '';
+  const tabs = h('div', { class: 'tabs' });
   const search = h('input', { type: 'search', placeholder: 'Name, Kundennr., Ort, E-Mail', class: 'w220' });
   const tbody = h('tbody', {});
   const count = h('span', { class: 'muted' });
+  const newBox = h('div', { class: 'hidden' });
+
   const render = () => {
+    tabs.replaceChildren(...[{ id: '', name: 'Alle' }, ...categories].map((c) => {
+      const n = c.id ? list.filter((x) => x.category_id === c.id).length : list.length;
+      return h('button', { class: c.id === active ? 'tab active' : 'tab', onclick: () => { active = c.id; newBox.classList.add('hidden'); render(); } },
+        `${c.name} (${n})`);
+    }));
     const q = search.value.trim().toLowerCase();
-    const rows = list.filter((c) => (!category.value || c.category_name === category.value) &&
+    const rows = list.filter((c) => (!active || c.category_id === active) &&
       (!q || [c.name, c.customer_number, c.city, c.email].some((v) => (v ?? '').toLowerCase().includes(q))));
     tbody.replaceChildren(...rows.map((c) => h('tr', {},
       h('td', {}, c.customer_number ?? ''),
-      h('td', {}, h('div', {}, c.name), h('div', { class: 'muted' },
+      h('td', {}, h('div', {}, c.name, c.sevdesk_id ? '' : h('span', {}, ' ', badge('pending'))), h('div', { class: 'muted' },
         c.is_person ? (c.parent_name ? `Ansprechpartner bei ${c.parent_name}` : 'Person') : 'Organisation')),
       h('td', {}, c.category_name ?? ''),
       h('td', {}, [c.street, [c.zip, c.city].filter(Boolean).join(' '), c.country].filter(Boolean).join(', ')),
@@ -503,48 +508,48 @@ async function contactsView() {
         .filter(Boolean).map((v) => h('div', {}, v))))));
     count.textContent = `${rows.length} von ${list.length} Kontakten`;
   };
-  category.addEventListener('change', render);
   search.addEventListener('input', render);
+
+  const openNew = () => {
+    const kind = h('select', { name: 'kind' }, h('option', { value: 'org' }, 'Firma / Organisation'), h('option', { value: 'person' }, 'Person'));
+    const orgFields = h('div', { class: 'form-row' }, field('Firmenname', h('input', { name: 'name' })));
+    const personFields = h('div', { class: 'form-row hidden' },
+      field('Vorname', h('input', { name: 'surename' })), field('Nachname', h('input', { name: 'familyname' })));
+    kind.addEventListener('change', () => {
+      orgFields.classList.toggle('hidden', kind.value === 'person');
+      personFields.classList.toggle('hidden', kind.value !== 'person');
+    });
+    const category = h('select', { name: 'categoryId' }, categories.map((c) => h('option', { value: c.id, selected: c.id === (active || '3') }, c.name)));
+    const country = h('select', { name: 'countryId' }, [...countries].sort((a, b) => a.name.localeCompare(b.name, 'de'))
+      .map((c) => h('option', { value: c.id, selected: c.id === '1' }, c.name)));
+    const form = h('div', { class: 'card form' },
+      field('Art', kind), field('Kategorie', category), orgFields, personFields,
+      field('Straße', h('input', { name: 'street' })), field('PLZ', h('input', { name: 'zip' })), field('Ort', h('input', { name: 'city' })),
+      field('Land', country), field('E-Mail', h('input', { name: 'email', type: 'email' })), field('Telefon', h('input', { name: 'phone' })),
+      field('Mobil', h('input', { name: 'mobile' })), field('Webseite', h('input', { name: 'website' })), field('USt-IdNr.', h('input', { name: 'vatNumber' })));
+    const save = h('button', { onclick: async () => {
+      const f = readForm(form);
+      const input = { ...f, name: f.kind === 'org' ? f.name : '', surename: f.kind === 'person' ? f.surename : '',
+        familyname: f.kind === 'person' ? f.familyname : '' };
+      save.setAttribute('disabled', '');
+      const r = await run(() => api.call('createContact', input), 'Kontakt angelegt, wird an SevDesk übertragen');
+      save.removeAttribute('disabled');
+      if (r) go('contacts', { category: f.categoryId });
+    } }, 'Anlegen');
+    newBox.replaceChildren(form, h('div', { class: 'toolbar' }, save,
+      h('button', { class: 'secondary', onclick: () => newBox.classList.add('hidden') }, 'Abbrechen')));
+    newBox.classList.remove('hidden');
+  };
+
   render();
   return h('div', {},
     h('h1', {}, 'Kontakte'),
-    h('p', { class: 'muted' }, 'Alle Kontakte aus SevDesk, z. B. Kunden, Lieferanten, Partner und Interessenten. Bearbeitet werden sie in SevDesk; die App übernimmt Änderungen beim nächsten Sync.'),
-    list.length
-      ? h('div', {}, h('div', { class: 'toolbar' }, category, ' ', search, ' ', count),
-        h('table', {}, h('thead', {}, h('tr', {}, h('th', {}, 'Kundennr.'), h('th', {}, 'Name'), h('th', {}, 'Kategorie'), h('th', {}, 'Adresse'),
-          h('th', {}, 'Kontakt'), h('th', {}, 'Steuer'))), tbody))
-      : h('p', { class: 'muted' }, 'Noch keine Kontakte. Klicke auf „Jetzt synchronisieren“.'));
-}
-
-async function suppliersView() {
-  const list = (await api.call<any[]>('listSuppliers')).filter((s) => !s.deleted_in_sevdesk);
-  const form = h('div', { class: 'card form' },
-    field('Name', h('input', { name: 'name' })), field('Kundennr. beim Lieferanten', h('input', { name: 'customer_number' })),
-    field('E-Mail für Bestellungen', h('input', { name: 'email', type: 'email' })), field('Straße', h('input', { name: 'street' })),
-    field('PLZ', h('input', { name: 'zip' })), field('Ort', h('input', { name: 'city' })), field('Land', h('input', { name: 'country' })));
-  return h('div', {},
-    h('h1', {}, 'Lieferanten'),
-    h('p', { class: 'muted' }, 'Lieferanten kommen aus SevDesk (Kategorie „Lieferant“). Neue Lieferanten werden auch in SevDesk angelegt. Adresse und E-Mail kommen beim Sync aus SevDesk und werden für das Bestell-PDF genutzt. Hier eingetragene Werte gelten nur, solange SevDesk keine Angabe hat.'),
-    form,
-    h('div', { class: 'toolbar' }, h('button', { onclick: async () => {
-      if (await run(() => api.call('createSupplier', readForm(form)), 'Lieferant angelegt')) go('suppliers');
-    } }, 'Lieferant anlegen')),
-    list.length ? h('table', {},
-      h('thead', {}, h('tr', {}, h('th', {}, 'Name'), h('th', {}, 'Adresse'), h('th', {}, 'E-Mail'), h('th', {}, 'SevDesk'), h('th', {}))),
-      h('tbody', {}, list.map((s) => h('tr', {}, h('td', {}, s.name), h('td', {}, [s.street, [s.zip, s.city].filter(Boolean).join(' ')].filter(Boolean).join(', ')),
-        h('td', {}, s.email ?? ''), h('td', {}, s.sevdesk_id ? h('span', { class: 'badge done' }, 'verbunden') : badge('pending')),
-        h('td', {}, h('button', { class: 'secondary small-btn', onclick: () => editSupplier(s) }, 'Adresse bearbeiten')))))) : h('p', { class: 'muted' }, 'Noch keine Lieferanten.'));
-}
-
-function editSupplier(s: any) {
-  const form = h('div', { class: 'card form' },
-    field('E-Mail', h('input', { name: 'email', value: s.email ?? '' })), field('Straße', h('input', { name: 'street', value: s.street ?? '' })),
-    field('PLZ', h('input', { name: 'zip', value: s.zip ?? '' })), field('Ort', h('input', { name: 'city', value: s.city ?? '' })),
-    field('Land', h('input', { name: 'country', value: s.country ?? '' })));
-  document.getElementById('main')!.replaceChildren(h('div', {}, h('h1', {}, s.name), form,
-    h('div', { class: 'toolbar' },
-      h('button', { onclick: async () => { if (await run(() => api.call('updateSupplier', s.id, readForm(form)), 'Gespeichert')) go('suppliers'); } }, 'Speichern'),
-      h('button', { class: 'secondary', onclick: () => go('suppliers') }, 'Zurück'))));
+    h('p', { class: 'muted' }, 'Alle Kontakte aus SevDesk. Neue Kontakte werden sofort an SevDesk übertragen (ohne Verbindung beim nächsten Sync). Bearbeitet werden sie in SevDesk; die App übernimmt Änderungen beim nächsten Sync.'),
+    tabs,
+    h('div', { class: 'toolbar' }, h('button', { onclick: openNew }, '+ Neuer Kontakt'), ' ', search, ' ', count),
+    newBox,
+    h('table', {}, h('thead', {}, h('tr', {}, h('th', {}, 'Kundennr.'), h('th', {}, 'Name'), h('th', {}, 'Kategorie'), h('th', {}, 'Adresse'),
+      h('th', {}, 'Kontakt'), h('th', {}, 'Steuer'))), tbody));
 }
 
 // ---------------------------------------------------------------------------
@@ -552,7 +557,7 @@ function editSupplier(s: any) {
 // ---------------------------------------------------------------------------
 
 const OUTBOX_LABEL: Record<string, string> = {
-  create_supplier: 'Lieferant anlegen', create_article: 'Artikel anlegen', stock_delta: 'Bestand ändern', supplier_invoice: 'Beleg übertragen',
+  create_supplier: 'Lieferant anlegen', create_contact: 'Kontakt anlegen', create_article: 'Artikel anlegen', stock_delta: 'Bestand ändern', supplier_invoice: 'Beleg übertragen',
 };
 
 async function syncView() {

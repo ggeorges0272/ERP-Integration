@@ -143,7 +143,8 @@ export function articlesBelowMinStock(db: DB): Article[] {
 
 export interface Contact {
   id: number;
-  sevdesk_id: string;
+  /** null, solange ein in der App angelegter Kontakt noch nicht übertragen ist. */
+  sevdesk_id: string | null;
   name: string;
   customer_number: string | null;
   category_id: string | null;
