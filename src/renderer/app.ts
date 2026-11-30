@@ -461,20 +461,23 @@ const isoWeek = (iso: string) => {
 
 async function timesheetView() {
   const [employees, projects, activities] = await Promise.all([
-    api.call<any[]>('listEmployees', { activeOnly: true }),
+    api.call<any[]>('listEmployees'),
     api.call<any[]>('listProjects', { status: 'open' }),
     api.call<string[]>('timeActivities'),
   ]);
   const page = h('div', {}, h('h1', {}, 'Zeiterfassung'));
+  // Auch inaktive Mitarbeiter bleiben wählbar, damit alte Wochen und Exporte erreichbar sind; buchen nur aktive.
   if (!employees.length) {
     page.append(h('div', { class: 'card' }, 'Lege zuerst Mitarbeiter mit internem Stundensatz unter ',
       h('a', { href: '#', onclick: (e: Event) => (e.preventDefault(), go('settings')) }, 'Einstellungen › Mitarbeiter'), ' an.'));
     return page;
   }
-  if (!employees.some((e) => e.id === lastEmployeeId)) lastEmployeeId = employees[0].id;
+  if (!employees.some((e) => e.id === lastEmployeeId)) lastEmployeeId = (employees.find((e) => e.active) ?? employees[0]).id;
   timesheetDate ??= today();
+  const isActive = () => !!employees.find((e) => e.id === lastEmployeeId)?.active;
+  const empLabel = (e: any) => `${e.name}${e.active ? '' : ' (inaktiv)'}`;
 
-  const emp = h('select', {}, employees.map((e) => h('option', { value: e.id, selected: e.id === lastEmployeeId }, e.name)));
+  const emp = h('select', {}, employees.map((e) => h('option', { value: e.id, selected: e.id === lastEmployeeId }, empLabel(e))));
   const dateInput = h('input', { type: 'date', value: timesheetDate });
   const title = h('h2', { class: 'm0' });
   const sheetBox = h('div', {});
@@ -494,15 +497,42 @@ async function timesheetView() {
           hours: Array(7).fill(0), notes: Array(7).fill(null) });
       }
     }
+    // Nach dem Speichern nur Werte und Summen aktualisieren – kein Neuzeichnen, damit Fokus und Eingaben
+    // in anderen Zellen (Tab-Taste) erhalten bleiben.
+    const rowSums = new Map<string, HTMLElement>();
+    const dayTotalCells = w.days.map((_: string, i: number) => h('th', { class: `num ${i >= 5 ? 'weekend' : ''}` }, w.dayTotals[i] ? hrs(w.dayTotals[i]) : ''));
+    const totalCell = h('th', { class: 'num' }, hrs(w.total));
+    const rowKey = (r: any) => `${r.project_id}|${r.activity}`;
+    const applyTotals = (next: any) => {
+      next.dayTotals.forEach((t: number, i: number) => (dayTotalCells[i].textContent = t ? hrs(t) : ''));
+      totalCell.textContent = hrs(next.total);
+      for (const [key, el] of rowSums) {
+        const nr = next.rows.find((x: any) => rowKey(x) === key);
+        el.textContent = hrs(nr ? nr.hours.reduce((a: number, b: number) => a + b, 0) : 0);
+      }
+    };
+    const editable = isActive();
     const cell = (r: any, i: number) => {
-      const inp = h('input', { type: 'number', min: '0', max: '24', step: '0.25', class: 'cell', value: r.hours[i] || '',
-        disabled: r.project_status !== 'open', title: r.notes[i] ?? '' });
+      let saved = r.hours[i] || 0;
+      const inp = h('input', { type: 'number', min: '0', max: '24', step: '0.25', class: 'cell', value: saved || '',
+        disabled: r.project_status !== 'open' || !editable, title: r.notes[i] ?? '' });
       inp.addEventListener('change', async () => {
+        const wanted = Number(inp.value || 0);
         const next = await run(() => api.call('setWeekCell', { employee_id: lastEmployeeId, project_id: r.project_id, activity: r.activity,
-          work_date: w.days[i], hours: Number(inp.value || 0) }));
-        render(next ?? undefined);
+          work_date: w.days[i], hours: wanted }));
+        if (!next) { inp.value = saved ? String(saved) : ''; return; }
+        const nr = next.rows.find((x: any) => rowKey(x) === rowKey(r));
+        saved = nr ? nr.hours[i] : 0;
+        // Nur zurückschreiben, wenn der Nutzer nicht schon weitergetippt hat.
+        if (Number(inp.value || 0) === wanted) inp.value = saved ? String(saved) : '';
+        applyTotals(next);
       });
       return h('td', { class: `num ${i >= 5 ? 'weekend' : ''}` }, inp, r.notes[i] && h('span', { class: 'note-dot', title: r.notes[i] }, '•'));
+    };
+    const sumCell = (r: any) => {
+      const el = h('strong', {}, hrs(r.hours.reduce((a: number, b: number) => a + b, 0)));
+      rowSums.set(rowKey(r), el);
+      return h('td', { class: 'num' }, el);
     };
     sheetBox.replaceChildren(h('div', { class: 'scroll-x' }, h('table', { class: 'timesheet' },
       h('thead', {}, h('tr', {}, h('th', {}, 'Projekt'), h('th', {}, 'Tätigkeit'),
@@ -513,11 +543,11 @@ async function timesheetView() {
           h('div', { class: 'muted small' }, r.project_name, r.project_status !== 'open' ? ' (abgeschlossen)' : '')),
         h('td', {}, r.activity || '–'),
         r.hours.map((_: number, i: number) => cell(r, i)),
-        h('td', { class: 'num' }, h('strong', {}, hrs(r.hours.reduce((a: number, b: number) => a + b, 0))))))
+        sumCell(r)))
         : h('tr', {}, h('td', { colspan: 10, class: 'muted' }, 'Noch keine Stunden in dieser Woche. Füge unten eine Zeile hinzu.'))),
-      h('tfoot', {}, h('tr', {}, h('th', {}, 'Summe'), h('th', {}),
-        w.dayTotals.map((t: number, i: number) => h('th', { class: `num ${i >= 5 ? 'weekend' : ''}` }, t ? hrs(t) : '')),
-        h('th', { class: 'num' }, hrs(w.total)))))));
+      h('tfoot', {}, h('tr', {}, h('th', {}, 'Summe'), h('th', {}), dayTotalCells, totalCell))))
+      , ...(editable ? [] : [h('p', { class: 'muted small mt' }, 'Mitarbeiter ist inaktiv – Stunden nur ansehen und exportieren.')]));
+    addRow.hidden = !editable;
   };
 
   const setDate = (d: string) => { timesheetDate = d; dateInput.value = d; render(); };
@@ -539,7 +569,7 @@ async function timesheetView() {
   const first = `${today().slice(0, 8)}01`;
   const from = h('input', { type: 'date', value: first });
   const to = h('input', { type: 'date', value: today() });
-  const who = h('select', {}, h('option', { value: '' }, 'alle Mitarbeiter'), employees.map((e) => h('option', { value: e.id }, e.name)));
+  const who = h('select', {}, h('option', { value: '' }, 'alle Mitarbeiter'), employees.map((e) => h('option', { value: e.id }, empLabel(e))));
   const exportCsv = async () => {
     const list = await run(() => api.call<any[]>('listTimeEntries', { from: from.value, to: to.value, employee_id: Number(who.value) || undefined }));
     if (!list) return;

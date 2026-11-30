@@ -83,13 +83,17 @@ describe('Zeiterfassung', () => {
     expect(w.rows.find((r) => r.project_id === p.id)).toMatchObject({ activity: 'Montage', hours: [0, 5, 0, 0, 0, 0, 0], notes: [null, 'vormittags; nachmittags', null, null, null, null, null] });
     expect(w.total).toBe(12.5);
 
+    // Weniger Stunden: von der jüngsten Buchung abziehen, Notizen und Sätze bleiben
     w = setWeekCell(db, { employee_id: e.id, project_id: p.id, activity: 'Montage', work_date: '2026-12-01', hours: 4 });
-    const cell = listTimeEntries(db, { project_id: p.id });
-    expect(cell).toHaveLength(1);
-    expect(cell[0]).toMatchObject({ hours: 4, note: 'vormittags; nachmittags' });
-    // Zusammenfassen zählt die alten Buchungen nicht doppelt gegen die 24 Stunden
+    expect(listTimeEntries(db, { project_id: p.id }).map((x) => [x.hours, x.note])).toEqual([[2, 'nachmittags'], [2, 'vormittags']]);
+    // Mehr Stunden: Differenz als neue Buchung zum aktuellen Satz – alte Buchungen behalten ihren Satz
+    saveEmployee(db, { id: e.id, name: 'Georg', hourly_cost: 80 });
+    setWeekCell(db, { employee_id: e.id, project_id: p.id, activity: 'Montage', work_date: '2026-12-01', hours: 5 });
+    expect(listTimeEntries(db, { project_id: p.id }).map((x) => [x.hours, x.hourly_cost])).toEqual([[1, 80], [2, 60], [2, 60]]);
+    expect(getProject(db, p.id).hours.laborActual).toBe(4 * 60 + 80);
     setWeekCell(db, { employee_id: e.id, project_id: p.id, activity: 'Montage', work_date: '2026-12-01', hours: 24 });
     expect(() => setWeekCell(db, { employee_id: e.id, project_id: q.id, activity: '', work_date: '2026-12-01', hours: 1 })).toThrow(/24/);
+    expect(() => setWeekCell(db, { employee_id: e.id, project_id: p.id, activity: 'Montage', work_date: '2026-12-01', hours: 25 })).toThrow(/24/);
 
     w = setWeekCell(db, { employee_id: e.id, project_id: p.id, activity: 'Montage', work_date: '2026-12-01', hours: 0 });
     expect(w.rows.map((r) => r.project_id)).toEqual([q.id]);

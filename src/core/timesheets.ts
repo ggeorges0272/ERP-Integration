@@ -239,7 +239,8 @@ export function weekSheet(db: DB, employeeId: number, date: string): WeekSheet {
 
 /**
  * Setzt die Stunden einer Zelle im Wochenzettel (Mitarbeiter × Projekt × Tätigkeit × Tag).
- * Mehrere Buchungen dieser Zelle werden zu einer zusammengefasst, Notizen bleiben erhalten; 0 löscht die Zelle.
+ * Gebuchte Stunden behalten ihren Stundensatz: Mehr Stunden werden als neue Buchung zum aktuellen Satz ergänzt,
+ * weniger Stunden werden von den jüngsten Buchungen abgezogen; 0 löscht die Zelle.
  */
 export function setWeekCell(
   db: DB,
@@ -254,21 +255,22 @@ export function setWeekCell(
     if (hours < 0) throw new Error('Stunden dürfen nicht negativ sein');
     const current = round(existing.reduce((s, e) => s + e.hours, 0), 2);
     if (hours === current) return weekSheet(db, input.employee_id, input.work_date);
-    if (hours === 0) {
-      openProject(db, input.project_id);
-      db.prepare(`DELETE FROM time_entries WHERE id IN (${existing.map(() => '?').join(',')})`).run(...existing.map((e) => e.id));
-      return weekSheet(db, input.employee_id, input.work_date);
-    }
-    const note = existing.map((e) => e.note).filter(Boolean).join('; ') || null;
-    const entry = { project_id: input.project_id, employee_id: input.employee_id, work_date: input.work_date, hours, activity, note };
-    if (existing.length) {
-      // Erst die zusammengefassten Buchungen entfernen, damit die 24-Stunden-Prüfung sie nicht doppelt zählt
-      // (die Transaktion rollt bei einem Fehler alles zurück).
-      const rest = existing.slice(1).map((e) => e.id);
-      if (rest.length) db.prepare(`DELETE FROM time_entries WHERE id IN (${rest.map(() => '?').join(',')})`).run(...rest);
-      updateTimeEntry(db, existing[0].id, entry);
+    openProject(db, input.project_id);
+    if (hours > current) {
+      addTimeEntry(db, { project_id: input.project_id, employee_id: input.employee_id, work_date: input.work_date, hours: round(hours - current, 2), activity });
     } else {
-      addTimeEntry(db, entry);
+      // von der jüngsten Buchung an kürzen bzw. löschen
+      let remove = round(current - hours, 2);
+      for (const e of [...existing].reverse()) {
+        if (remove <= 0) break;
+        if (e.hours <= remove) {
+          db.prepare('DELETE FROM time_entries WHERE id = ?').run(e.id);
+          remove = round(remove - e.hours, 2);
+        } else {
+          db.prepare('UPDATE time_entries SET hours = ? WHERE id = ?').run(round(e.hours - remove, 2), e.id);
+          remove = 0;
+        }
+      }
     }
     return weekSheet(db, input.employee_id, input.work_date);
   })();
