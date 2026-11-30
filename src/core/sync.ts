@@ -855,12 +855,28 @@ export function legalFormLabel(code: string): string {
 
 /** Einstellungen, deren Wert aus SevDesk kommt und daher auf der Einstellungsseite gesperrt ist. */
 export function companyKeysFromSevdesk(db: DB): string[] {
-  try {
-    const v = JSON.parse(getSetting(db, 'company_sevdesk_keys') || '[]');
-    return Array.isArray(v) ? v.map(String) : [];
-  } catch {
-    return [];
+  const stored = getSetting(db, 'company_sevdesk_keys');
+  if (stored !== undefined) {
+    try {
+      const v = JSON.parse(stored || '[]');
+      return Array.isArray(v) ? v.map(String) : [];
+    } catch {
+      return [];
+    }
   }
+  // Ältere Installationen kennen die Herkunft noch nicht: aus dem letzten SevClient-Abzug ableiten.
+  let snap: Record<string, string> = {};
+  try {
+    snap = JSON.parse(getSetting(db, 'sevclient_fields') || '{}');
+  } catch {
+    /* ignorieren */
+  }
+  const keys = Object.entries(COMPANY_FIELDS)
+    .filter(([, candidates]) => candidates.some((k) => snap[k]))
+    .map(([key]) => key);
+  if (snap.addressZip || snap.addressCity) keys.push('company_zip_city');
+  if (snap.addressCountry) keys.push('company_country');
+  return keys.sort();
 }
 
 /**
