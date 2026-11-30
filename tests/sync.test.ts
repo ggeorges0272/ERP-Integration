@@ -520,3 +520,55 @@ describe('Kontakte anlegen', () => {
     expect(listContacts(db)).toEqual([]);
   });
 });
+
+describe('Firmendaten aus SevDesk', () => {
+  it('übernimmt Firmendaten in die Einstellungen und speichert alle Felder', async () => {
+    const { getSetting } = await import('../src/core/db');
+    fake.sevClient = {
+      id: '42', objectName: 'SevClient', name: 'RoboTeGG', ceoName: 'Georg Georges', formOfCompany: 'Einzelunternehmer',
+      addressStreet: 'Dr.-Paul-Müller-Straße 70', addressZip: '57368', addressCity: 'Lennestadt',
+      addressCountry: { id: '1', objectName: 'StaticCountry' }, contactPhone: '+49 151', contactEmail: 'g@x.de',
+      contactWebsite: 'https://robo-tegg.de/', bankIban: 'DE00 1234', vatNumber: 'DE999', taxNumber: '1/2/3',
+      templateMainColor: '#fff', smallSettlement: 0,
+    };
+    await pullFromSevdesk(db, client);
+    expect(getSetting(db, 'company_name')).toBe('RoboTeGG');
+    expect(getSetting(db, 'company_owner')).toBe('Georg Georges');
+    expect(getSetting(db, 'company_zip_city')).toBe('57368 Lennestadt');
+    expect(getSetting(db, 'company_country')).toBe('Deutschland');
+    expect(getSetting(db, 'company_website')).toBe('https://robo-tegg.de/');
+    expect(getSetting(db, 'company_iban')).toBe('DE00 1234');
+    const raw = JSON.parse(getSetting(db, 'sevclient_fields')!);
+    expect(raw).toMatchObject({ name: 'RoboTeGG', addressCountry: '1', smallSettlement: '0' });
+    expect(raw.templateMainColor).toBeUndefined();
+
+    // In SevDesk geleerte Felder werden auch lokal geleert; fehlende Felder bleiben
+    fake.sevClient = { ...fake.sevClient, bankIban: null, vatNumber: '' };
+    delete fake.sevClient.taxNumber;
+    await pullFromSevdesk(db, client);
+    expect(getSetting(db, 'company_iban')).toBe('');
+    expect(getSetting(db, 'company_vat_id')).toBe('');
+    expect(getSetting(db, 'company_tax_number')).toBe('1/2/3');
+
+    // Abruf scheitert: gespeicherte Werte bleiben
+    fake.sevClient = null;
+    await pullFromSevdesk(db, client);
+    expect(getSetting(db, 'company_name')).toBe('RoboTeGG');
+  });
+});
+
+describe('Einstellungen', () => {
+  it('überschreibt aus SevDesk übernommene Firmendaten nicht von der Einstellungsseite', async () => {
+    const { ErpService } = await import('../src/core/service');
+    const { getSetting } = await import('../src/core/db');
+    const service = new ErpService(db, { get: () => undefined, set: () => {} });
+    service.saveSettings({ company_name: 'Lokal', order_prefix: 'X' });
+    expect(getSetting(db, 'company_name')).toBe('Lokal');
+
+    fake.sevClient = { name: 'RoboTeGG' };
+    await pullFromSevdesk(db, client);
+    service.saveSettings({ company_name: 'Alt', order_prefix: 'B' });
+    expect(getSetting(db, 'company_name')).toBe('RoboTeGG');
+    expect(getSetting(db, 'order_prefix')).toBe('B');
+  });
+});

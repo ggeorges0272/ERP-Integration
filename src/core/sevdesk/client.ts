@@ -201,6 +201,12 @@ export class SevdeskClient {
     });
   }
 
+  /** Firmendaten des SevDesk-Kontos (Einstellungen › Unternehmen). */
+  async getSevClient(): Promise<Record<string, unknown> | undefined> {
+    const res = await this.request<{ objects: Record<string, unknown>[] | Record<string, unknown> }>('GET', '/SevClient');
+    return Array.isArray(res.objects) ? res.objects[0] : res.objects;
+  }
+
   /** Alle Kontakte (Organisationen und Personen) aller Kategorien. */
   listContacts(): Promise<SevdeskContact[]> {
     return this.listAll<SevdeskContact>('/Contact', { depth: 1 });

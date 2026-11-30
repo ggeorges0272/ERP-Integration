@@ -18,11 +18,23 @@ import { activateLicense, licenseStatus } from './license';
 /** Einstellungen, die die Oberfläche lesen und schreiben darf (ohne Token). */
 export const EDITABLE_SETTINGS = [
   'company_name',
+  'company_owner',
+  'company_legal_form',
   'company_street',
+  'company_zip',
+  'company_city',
   'company_zip_city',
+  'company_country',
   'company_email',
   'company_phone',
+  'company_fax',
+  'company_website',
+  'company_bank_name',
+  'company_iban',
+  'company_bic',
   'company_vat_id',
+  'company_tax_number',
+  'company_tax_office',
   'order_prefix',
   'voucher_account_id',
   'voucher_tax_rule_id',
@@ -61,15 +73,33 @@ export class ErpService {
   ) {}
 
   // --- Einstellungen & Lizenz -------------------------------------------------
-  getSettings(): Record<EditableSetting, string> & { hasToken: boolean } {
+  getSettings(): Record<EditableSetting, string> & {
+    hasToken: boolean;
+    companyFromSevdesk: string;
+    sevclientFields: Record<string, string>;
+  } {
     const out = {} as Record<EditableSetting, string>;
     for (const k of EDITABLE_SETTINGS) out[k] = getSetting(this.db, k) ?? '';
-    return { ...out, hasToken: Boolean(this.tokens.get()) };
+    let sevclientFields: Record<string, string> = {};
+    try {
+      sevclientFields = JSON.parse(getSetting(this.db, 'sevclient_fields') || '{}');
+    } catch {
+      /* ignorieren */
+    }
+    return {
+      ...out,
+      hasToken: Boolean(this.tokens.get()),
+      companyFromSevdesk: getSetting(this.db, 'company_from_sevdesk') || '',
+      sevclientFields,
+    };
   }
 
   saveSettings(values: Partial<Record<EditableSetting, string>>): void {
+    // Firmendaten aus SevDesk sind führend und werden nicht von der Einstellungsseite überschrieben.
+    const companyLocked = Boolean(getSetting(this.db, 'company_from_sevdesk'));
     for (const [k, v] of Object.entries(values)) {
       if (!(EDITABLE_SETTINGS as readonly string[]).includes(k)) throw new Error(`Unbekannte Einstellung ${k}`);
+      if (companyLocked && k.startsWith('company_')) continue;
       setSetting(this.db, k, String(v ?? '').trim());
     }
   }
@@ -156,6 +186,12 @@ export class ErpService {
       email: s.company_email,
       phone: s.company_phone,
       vatId: s.company_vat_id,
+      owner: s.company_owner,
+      website: s.company_website,
+      taxNumber: s.company_tax_number,
+      bankName: s.company_bank_name,
+      iban: s.company_iban,
+      bic: s.company_bic,
     };
     return renderOrderPdf(po.getOrder(this.db, id), company);
   }

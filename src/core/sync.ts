@@ -138,9 +138,10 @@ export async function pullFromSevdesk(db: DB, client: SevdeskClient): Promise<Pu
   const suppliersBefore = linkedBefore('suppliers');
   const articlesBefore = linkedBefore('articles');
   // Kategorien und Länder dienen der Anzeige und den Auswahllisten; ein Fehler hier soll den Abgleich nicht verhindern.
-  const [categories, countryList] = await Promise.all([
+  const [categories, countryList, sevClient] = await Promise.all([
     client.listContactCategories().catch(() => [] as SevdeskCategory[]),
     client.listCountries().catch(() => null),
+    client.getSevClient().catch(() => undefined),
   ]);
   const [allContacts, parts, details] = await Promise.all([
     client.listContacts(),
@@ -253,6 +254,7 @@ export async function pullFromSevdesk(db: DB, client: SevdeskClient): Promise<Pu
     if (countryList?.length) {
       setSetting(db, 'countries', JSON.stringify(countryList.map((c) => ({ id: String(c.id), name: c.name }))));
     }
+    if (sevClient) applyCompanySettings(db, sevClient);
 
     setSetting(db, 'last_pull_at', new Date().toISOString());
     logEvent(db, 'sync.pull', 'Abgleich mit SevDesk', result);
@@ -792,4 +794,67 @@ async function processCreateContact(db: DB, client: SevdeskClient, entry: Outbox
     p.done[type] = true;
     save();
   }
+}
+
+// --- Firmendaten aus SevDesk ----------------------------------------------------
+
+/** App-Einstellung → mögliche Feldnamen im SevClient-Objekt (erstes nicht leeres gewinnt). */
+const COMPANY_FIELDS: Record<string, string[]> = {
+  company_name: ['name'],
+  company_owner: ['ceoName', 'owner'],
+  company_legal_form: ['formOfCompany', 'legalForm'],
+  company_street: ['addressStreet', 'street'],
+  company_zip: ['addressZip', 'zip'],
+  company_city: ['addressCity', 'city'],
+  company_phone: ['contactPhone', 'phone'],
+  company_fax: ['contactFax', 'fax'],
+  company_email: ['contactEmail', 'email'],
+  company_website: ['contactWebsite', 'website', 'homepage', 'url'],
+  company_bank_name: ['bank', 'bankName'],
+  company_iban: ['bankIban', 'iban'],
+  company_bic: ['bankBic', 'bic'],
+  company_vat_id: ['vatNumber', 'vatId'],
+  company_tax_number: ['taxNumber'],
+  company_tax_office: ['taxOffice', 'taxOfficeName'],
+};
+
+/** Feldnamen, die technische Interna sind und nicht angezeigt werden. */
+const HIDDEN_SEVCLIENT_FIELDS = new Set(['objectName', 'additionalInformation', 'create', 'update', 'templateMainColor', 'templateSubColor']);
+
+function scalar(v: unknown): string | undefined {
+  if (v === null || v === undefined) return undefined;
+  if (typeof v === 'string') return v.trim() || undefined;
+  if (typeof v === 'number' || typeof v === 'boolean') return String(v);
+  return undefined;
+}
+
+/**
+ * Übernimmt die Firmendaten aus SevDesk (dort führend) in die Einstellungen. Zusätzlich werden alle
+ * einfachen Felder des SevClient-Objekts gespeichert, damit die Einstellungsseite sie vollständig zeigen kann.
+ */
+export function applyCompanySettings(db: DB, c: Record<string, unknown>): void {
+  // Liefert SevDesk ein Feld, gilt sein Wert – auch leer (dann wird der lokale Wert gelöscht).
+  // Kennt die Antwort keines der möglichen Felder, bleibt der lokale Wert unverändert.
+  for (const [key, candidates] of Object.entries(COMPANY_FIELDS)) {
+    const present = candidates.filter((k) => k in c);
+    if (!present.length) continue;
+    setSetting(db, key, present.map((k) => scalar(c[k])).find(Boolean) ?? '');
+  }
+  if ('addressZip' in c || 'addressCity' in c) {
+    setSetting(db, 'company_zip_city', [scalar(c.addressZip), scalar(c.addressCity)].filter(Boolean).join(' '));
+  }
+  if ('addressCountry' in c) {
+    const countryId =
+      c.addressCountry && typeof c.addressCountry === 'object' ? scalar((c.addressCountry as { id?: unknown }).id) : undefined;
+    const name = countryId ? countries(db).find((x) => x.id === countryId)?.name : '';
+    if (name !== undefined) setSetting(db, 'company_country', name); // unbekannte ID: alten Namen behalten
+  }
+  const raw: Record<string, string> = {};
+  for (const [k, v] of Object.entries(c)) {
+    if (HIDDEN_SEVCLIENT_FIELDS.has(k)) continue;
+    const s = scalar(v) ?? (v && typeof v === 'object' && 'id' in v ? scalar((v as { id?: unknown }).id) : undefined);
+    if (s) raw[k] = s;
+  }
+  setSetting(db, 'sevclient_fields', JSON.stringify(raw));
+  setSetting(db, 'company_from_sevdesk', new Date().toISOString());
 }

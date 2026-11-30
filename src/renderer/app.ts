@@ -587,9 +587,27 @@ async function settingsView() {
   const [s, lic] = await Promise.all([api.call('getSettings'), api.call('licenseStatus')]);
   const token = h('input', { type: 'password', placeholder: s.hasToken ? '•••••••• (hinterlegt)' : 'API-Token aus SevDesk' });
   const inp = (name: string, extra: Record<string, any> = {}) => h('input', { name, value: s[name] ?? '', ...extra });
+  // Firmendaten kommen aus SevDesk (Einstellungen › Unternehmen); lokal nur änderbar, solange noch kein Abgleich lief.
+  const fromSev = !!s.companyFromSevdesk;
+  const cin = (name: string) => inp(name, { disabled: fromSev });
   const company = h('div', { class: 'form' },
-    field('Firmenname', inp('company_name')), field('Straße', inp('company_street')), field('PLZ und Ort', inp('company_zip_city')),
-    field('E-Mail', inp('company_email')), field('Telefon', inp('company_phone')), field('USt-IdNr.', inp('company_vat_id')));
+    field('Firma', cin('company_name')), field('Inhaber', cin('company_owner')), field('Rechtsform', cin('company_legal_form')),
+    field('Straße', cin('company_street')), field('PLZ und Ort', cin('company_zip_city')), field('Land', cin('company_country')),
+    field('Telefon', cin('company_phone')), field('Fax', cin('company_fax')), field('E-Mail', cin('company_email')),
+    field('Webseite', cin('company_website')), field('Bank', cin('company_bank_name')), field('IBAN', cin('company_iban')),
+    field('BIC', cin('company_bic')), field('USt-IdNr.', cin('company_vat_id')), field('Steuernummer', cin('company_tax_number')),
+    field('Finanzamt', cin('company_tax_office')));
+  const LABELS: Record<string, string> = {
+    id: 'Kunden-ID', name: 'Firma', ceoName: 'Inhaber', formOfCompany: 'Rechtsform', addressStreet: 'Straße', addressZip: 'PLZ',
+    addressCity: 'Ort', addressCountry: 'Land (ID)', contactPhone: 'Telefon', contactFax: 'Fax', contactEmail: 'E-Mail',
+    contactWebsite: 'Webseite', website: 'Webseite', bank: 'Bank', bankIban: 'IBAN', bankBic: 'BIC', vatNumber: 'USt-IdNr.',
+    taxNumber: 'Steuernummer', smallSettlement: 'Kleinunternehmer (1 = ja)', status: 'Status', type: 'Kontoart',
+  };
+  const rawFields = Object.entries(s.sevclientFields ?? {}) as [string, string][];
+  const allFromSev = rawFields.length
+    ? h('details', { class: 'mt' }, h('summary', {}, `Alle Angaben aus SevDesk (${rawFields.length})`),
+      h('table', {}, h('tbody', {}, rawFields.map(([k, v]) => h('tr', {}, h('td', { class: 'muted' }, LABELS[k] ?? k), h('td', {}, v))))))
+    : null;
   const tech = h('div', { class: 'form' },
     field('Präfix Bestellnummer', inp('order_prefix', { placeholder: 'B' })),
     field('Buchungskonto für Wareneinkauf (ID in SevDesk)', inp('voucher_account_id', { placeholder: 'z. B. ID des Kontos 3400' })),
@@ -607,11 +625,20 @@ async function settingsView() {
         h('button', { onclick: async () => {
           if (token.value) await run(() => api.call('setToken', token.value));
           const r = await run(() => api.call('testConnection'));
-          if (r) { toast(`Verbindung ok (Buchhaltung ${r.bookkeepingVersion})`); await run(() => api.call('syncNow')); refreshFooter(); }
+          if (r) {
+            toast(`Verbindung ok (Buchhaltung ${r.bookkeepingVersion})`);
+            await run(() => api.call('syncNow'));
+            refreshFooter();
+            go('settings'); // Firmendaten aus SevDesk neu anzeigen
+          }
         } }, 'Speichern & Verbindung testen'))),
-    h('div', { class: 'card' }, h('h2', { class: 'mt0' }, 'Firmendaten für Bestellungen'), company),
+    h('div', { class: 'card' }, h('h2', { class: 'mt0' }, 'Firmendaten'),
+      h('p', { class: 'muted small' }, fromSev
+        ? `Aus SevDesk übernommen (Einstellungen › Unternehmen), zuletzt am ${deDate(s.companyFromSevdesk)}. Ändern bitte in SevDesk; die App übernimmt es beim nächsten Sync. Die Daten stehen im Fuß jeder Bestellung.`
+        : 'Werden beim ersten Sync aus SevDesk übernommen. Bis dahin kannst du sie hier eintragen.'),
+      company, allFromSev),
     h('div', { class: 'card' }, h('h2', { class: 'mt0' }, 'Buchhaltung & Abgleich'), tech),
-    h('div', { class: 'toolbar' }, h('button', { onclick: () => run(() => api.call('saveSettings', { ...readForm(company), ...readForm(tech) }), 'Einstellungen gespeichert') }, 'Einstellungen speichern')),
+    h('div', { class: 'toolbar' }, h('button', { onclick: () => run(() => api.call('saveSettings', { ...(fromSev ? {} : readForm(company)), ...readForm(tech) }), 'Einstellungen gespeichert') }, 'Einstellungen speichern')),
     h('div', { class: 'card' }, h('h2', { class: 'mt0' }, 'Lizenz'),
       h('p', {}, lic.message),
       field('Lizenzschlüssel', licKey),

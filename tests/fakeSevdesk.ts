@@ -34,6 +34,7 @@ export class FakeSevdesk {
     { id: '28', name: 'Interessent' },
   ];
   failCategories = false;
+  sevClient: Record<string, unknown> | null = null;
   addressCategories = [
     { id: '43', name: 'Privat' },
     { id: '47', name: 'Rechnungsadresse' },
@@ -67,6 +68,10 @@ export class FakeSevdesk {
       return json({ objects: list.slice(offset, offset + limit) });
     };
 
+    if (method === 'GET' && path === '/SevClient') {
+      if (!this.sevClient) return json({ error: { message: 'kaputt' } }, 500);
+      return json({ objects: [this.sevClient] });
+    }
     if (method === 'GET' && path === '/Tools/bookkeepingSystemVersion') return json({ objects: { version: this.version } });
     if (method === 'GET' && (path === '/ContactAddress' || path === '/CommunicationWay')) {
       if (this.failDetails) return json({ error: { message: 'kaputt' } }, 500);
