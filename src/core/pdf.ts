@@ -381,7 +381,7 @@ export function renderDeliveryNotePdf(note: DeliveryNotePdfData, company: Compan
     ['Kunden-Nr.', c.customer_number ?? ''],
     ['Ihre Bestellung', note.customer_reference ?? ''],
     ['Unsere AB', note.source_order_number ?? ''],
-    ['Projekt', note.project_number ? [note.project_number, note.project_name].filter(Boolean).join(' · ') : ''],
+    ['Projekt', note.project_number ?? ''],
     ['Versandart', note.shipping_method ?? ''],
     ['', ''],
     ['Ansprechpartner', tpl.buyerName ?? ''],

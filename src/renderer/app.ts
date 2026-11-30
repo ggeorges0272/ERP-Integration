@@ -97,6 +97,12 @@ function field(label: string, input: HTMLElement) {
   return h('label', {}, label, input);
 }
 
+/** Feld über die volle Breite eines Formularrasters. */
+function wide<T extends HTMLElement>(el: T): T {
+  el.classList.add('wide');
+  return el;
+}
+
 function readForm(root: HTMLElement): Record<string, string> {
   const out: Record<string, string> = {};
   root.querySelectorAll<HTMLInputElement>('[name]').forEach((el) => (out[el.name] = el.value));
@@ -1352,7 +1358,7 @@ async function settingsView() {
       field('Kopie an mich (Bcc)', h('select', { name: 'mail_bcc_self' },
         h('option', { value: '0', selected: s.mail_bcc_self !== '1' }, 'nein'), h('option', { value: '1', selected: s.mail_bcc_self === '1' }, 'ja'))),
       field('Betreff', inp('order_mail_subject', { placeholder: md.subject })),
-      field('Text', h('textarea', { name: 'order_mail_body', rows: 9, placeholder: md.body }, s.order_mail_body ?? ''))),
+      wide(field('Text', h('textarea', { name: 'order_mail_body', rows: 9, placeholder: md.body }, s.order_mail_body ?? '')))),
     h('p', { class: 'muted small' }, 'Platzhalter: {bestellnummer}, {anrede}, {ansprechpartner}, {angebot}, {angebot_satz}, {lieferant}, {liefertermin}, {besteller}, {firma}. Die Bestellung hängt immer als PDF an.'),
     smtpCard);
 

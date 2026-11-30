@@ -84,3 +84,4 @@ input:disabled, select:disabled { background: var(--bg); color: var(--muted); cu
 .notice.ok { background: #e9f7ef; border-color: #b9e3c9; }
 .notice.warn { background: #fff8e6; border-color: #f2d99b; }
 .badge.issued { color: var(--ok); }
+.form .wide { grid-column: 1 / -1; }
