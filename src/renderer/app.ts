@@ -251,6 +251,7 @@ function orderEditor(order: any | null, suppliers: any[], articles: any[]) {
     const f = await run(() => api.pickQuoteFile());
     if (f) { quoteFile = f; quoteBox.replaceChildren(quoteLink(f)); }
   };
+  const autoFilled = new Map<string, string>();
   // Lieferantenwechsel: Ansprechpartner laden und leere Felder mit Werten der letzten Bestellung füllen.
   const onSupplier = async (fillDefaults: boolean) => {
     const id = Number(supplier.value);
@@ -260,9 +261,12 @@ function orderEditor(order: any | null, suppliers: any[], articles: any[]) {
     ]);
     personsList.replaceChildren(...persons.map((p) => h('option', { value: p })));
     if (!fillDefaults) return;
-    for (const [k, v] of Object.entries(defaults)) {
-      const el = (header as Record<string, HTMLInputElement>)[k];
-      if (el && !el.value) el.value = v;
+    // Automatisch gesetzte Werte des vorigen Lieferanten ersetzen; von Hand geänderte Felder bleiben.
+    for (const [k, el] of Object.entries(header as Record<string, HTMLInputElement>)) {
+      if (!['contact_person', 'our_customer_number', 'delivery_address', 'shipping_method', 'delivery_terms', 'payment_terms'].includes(k)) continue;
+      if (el.value && el.value !== autoFilled.get(k)) continue;
+      el.value = defaults[k] ?? '';
+      autoFilled.set(k, el.value);
     }
   };
   supplier.addEventListener('change', () => void onSupplier(true));

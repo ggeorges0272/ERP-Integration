@@ -176,13 +176,21 @@ export function renderOrderPdf(order: OrderDetail, company: CompanyInfo, tpl: Or
       const titleH = doc.heightOfString(l.description, { width: descWidth });
       doc.font('Helvetica').fontSize(8.5);
       const bodyH = bullets.length ? doc.heightOfString(bullets.join('\n'), { width: descWidth, lineGap: 1.5 }) + 3 : 0;
-      ensure(Math.min(titleH + bodyH, pageBottom - 120) + 8, true);
+      const partH = l.part_number ? doc.heightOfString(l.part_number, { width: c.desc - c.art - 5 }) : 0;
+      ensure(Math.min(Math.max(titleH + bodyH, partH), pageBottom - 120) + 8, true);
       doc.font('Helvetica').fontSize(8.5).fillColor('#000');
       doc.text(String(l.position), c.pos, y);
       doc.fillColor(GREY);
-      if (l.part_number) doc.text(l.part_number, c.art, y, { width: c.desc - c.art - 5 });
+      let rowEnd = y;
+      if (l.part_number) {
+        doc.text(l.part_number, c.art, y, { width: c.desc - c.art - 5 });
+        rowEnd = doc.y;
+      }
       doc.text(qty(l.quantity), c.qty - 20, y, { width: 40, align: 'right' });
-      if (l.unit) doc.text(l.unit, c.unit, y, { width: c.price - c.unit });
+      if (l.unit) {
+        doc.text(l.unit, c.unit, y, { width: c.price - c.unit });
+        rowEnd = Math.max(rowEnd, doc.y);
+      }
       doc.text(eur(l.unit_price_net), c.price, y, { width: 60, align: 'right' });
       doc.text(eur(l.quantity * l.unit_price_net), c.total, y, { width: right - c.total - 3, align: 'right' });
       doc.font('Helvetica-Bold').text(l.description, c.desc, y, { width: descWidth });
@@ -193,7 +201,7 @@ export function renderOrderPdf(order: OrderDetail, company: CompanyInfo, tpl: Or
         doc.text(b, c.desc, y, { width: descWidth, lineGap: 1.5 });
         y = doc.y;
       }
-      y += 6;
+      y = Math.max(y, rowEnd) + 6;
     }
     doc.moveTo(left, y).lineTo(right, y).lineWidth(0.5).stroke(LINE);
     y += 6;

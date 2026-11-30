@@ -252,4 +252,14 @@ describe('PDF', () => {
     const pages = (pdf.toString('latin1').match(/\/Type \/Page\b/g) ?? []).length;
     expect(pages).toBeGreaterThan(1);
   });
+
+  it('rechnet umgebrochene Artikelnummern in die Zeilenhöhe ein', async () => {
+    const { s } = setup();
+    const line = { description: 'Kurz', part_number: 'SEHR-LANGE-ARTIKELNUMMER-12345-ABCDE', quantity: 1, unit_price_net: 1 };
+    const one = createOrder(db, { supplier_id: s.id, lines: Array(30).fill(line) });
+    const short = createOrder(db, { supplier_id: s.id, lines: Array(30).fill({ ...line, part_number: 'A1' }) });
+    const pages = async (id: number) =>
+      ((await renderOrderPdf(getOrder(db, id), { name: 'X' })).toString('latin1').match(/\/Type \/Page\b/g) ?? []).length;
+    expect(await pages(one.id)).toBeGreaterThan(await pages(short.id));
+  });
 });
