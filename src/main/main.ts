@@ -64,6 +64,17 @@ function createWindow(): void {
   win.webContents.on('will-navigate', (e) => e.preventDefault());
 }
 
+/**
+ * Datenordner (Datenbank, Belege). Standard ist der Benutzerordner des Betriebssystems;
+ * mit der Umgebungsvariable ERP_DATA_DIR lässt er sich frei wählen, z. B. C:\Opt\ERP\Daten.
+ * Muss vor "ready" gesetzt werden, damit auch Electrons eigene Dateien dort landen.
+ */
+const customDataDir = process.env.ERP_DATA_DIR?.trim();
+if (customDataDir) {
+  mkdirSync(customDataDir, { recursive: true });
+  app.setPath('userData', customDataDir);
+}
+
 app.whenReady().then(() => {
   const dataDir = app.getPath('userData');
   mkdirSync(join(dataDir, 'belege'), { recursive: true });

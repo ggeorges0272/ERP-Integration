@@ -24,6 +24,10 @@ npm run typecheck
 npm start         # App starten
 ```
 
+Datenbank und Belege liegen standardmäßig im Benutzerordner (Windows: `%APPDATA%\SevDesk ERP`).
+Ein anderer Ort lässt sich über die Umgebungsvariable `ERP_DATA_DIR` festlegen, z. B. unter Windows
+einmalig `setx ERP_DATA_DIR C:\Opt\ERP\Daten` (wirkt in neu geöffneten Fenstern).
+
 Projektaufbau:
 
 | Ordner | Inhalt |
