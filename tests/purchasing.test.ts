@@ -217,6 +217,15 @@ describe('Bestellung nach Vorlage', () => {
     });
   });
 
+  it('trennt Lieferanten-Nr. (SevDesk) und unsere Kundennummer (am Lieferanten)', () => {
+    const s = createSupplier(db, { name: 'Vinyas', customer_number: '11504' });
+    db.prepare("UPDATE suppliers SET sevdesk_id = '77' WHERE id = ?").run(s.id);
+    db.prepare("INSERT INTO contacts (sevdesk_id, name, customer_number) VALUES ('77', 'Vinyas', 'L-1123')").run();
+    expect(orderDefaults(db, s.id)).toEqual({ our_customer_number: '11504' });
+    const o = createOrder(db, { supplier_id: s.id, lines: [{ description: 'x', quantity: 1 }] });
+    expect(o).toMatchObject({ supplier_number: 'L-1123', our_customer_number: '11504' });
+  });
+
   it('nimmt Standardwerte, wenn es noch keine Bestellung beim Lieferanten gibt', async () => {
     const { setSetting } = await import('../src/core/db');
     const { s } = setup();

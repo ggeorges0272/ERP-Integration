@@ -110,7 +110,7 @@ export function renderOrderPdf(order: OrderDetail, company: CompanyInfo, tpl: Or
     const info: [string, string, boolean?][] = [
       ['Bestell-Nr.', order.number, true],
       ['Bestelldatum', deDate(order.order_date ?? order.created_at)],
-      ['Lieferanten-Nr.', s.customer_number ?? ''],
+      ['Lieferanten-Nr.', order.supplier_number ?? ''],
       ['Unsere Kunden-Nr.', order.our_customer_number ?? ''],
       ['Ihr Angebot', [order.quote_number, deDate(order.quote_date)].filter(Boolean).join(' / ')],
       ['', ''],

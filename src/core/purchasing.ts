@@ -97,6 +97,8 @@ export interface OrderTotals {
 
 export interface OrderDetail extends PurchaseOrder {
   supplier: Supplier;
+  /** Kundennummer des Lieferanten in SevDesk (z. B. „L-1123“), für „Lieferanten-Nr.“. */
+  supplier_number: string | null;
   lines: PurchaseOrderLine[];
   totals: OrderTotals;
   receipts: { id: number; receipt_date: string; delivery_note: string | null }[];
@@ -234,7 +236,8 @@ export function orderDefaults(db: DB, supplierId: number): Partial<Record<OrderH
     if (v) out[f] = v;
   }
   if (last?.contact_person) out.contact_person = last.contact_person;
-  if (last?.our_customer_number) out.our_customer_number = last.our_customer_number;
+  const ours = last?.our_customer_number || getSupplier(db, supplierId).customer_number;
+  if (ours) out.our_customer_number = ours;
   return out;
 }
 
@@ -283,7 +286,23 @@ export function getOrder(db: DB, id: number): OrderDetail {
   const invoices = db
     .prepare('SELECT * FROM supplier_invoices WHERE order_id = ? ORDER BY id')
     .all(id) as SupplierInvoice[];
-  return { ...order, supplier: getSupplier(db, order.supplier_id), lines, totals: computeTotals(lines), receipts, invoices };
+  const supplier = getSupplier(db, order.supplier_id);
+  const supplierNumber = supplier.sevdesk_id
+    ? (db.prepare('SELECT customer_number FROM contacts WHERE sevdesk_id = ?').get(supplier.sevdesk_id) as
+        | { customer_number: string | null }
+        | undefined)?.customer_number ?? null
+    : null;
+  return {
+    ...order,
+    // Ältere Bestellungen kennen das Feld noch nicht: unsere Kundennummer steht dann am Lieferanten.
+    our_customer_number: order.our_customer_number ?? supplier.customer_number,
+    supplier,
+    supplier_number: supplierNumber,
+    lines,
+    totals: computeTotals(lines),
+    receipts,
+    invoices,
+  };
 }
 
 export function listOrders(db: DB, filter: { status?: OrderStatus } = {}): OrderListItem[] {
