@@ -170,7 +170,7 @@ function findNetTotal(lines: string[]): number | null {
 const close = (a: number, b: number) => Math.abs(a - b) <= Math.max(0.02, Math.abs(b) * 0.005);
 
 /** Versucht eine Tabellenzeile als Position zu lesen: … Menge [Einheit] Einzelpreis [Rabatt] Gesamtpreis. */
-function parsePositionLine(line: string): ParsedQuoteLine | null {
+function parsePositionLine(line: string): { line: ParsedQuoteLine; mismatch: { lineTotal: number; quoted: number } | null } | null {
   const cols = line.trim().split(/\s{2,}/).map((c) => c.trim()).filter(Boolean);
   // Spalten, die nur durch ein Leerzeichen getrennt sind, am Zeilenende aufsplitten („2 Stk“, „17.500,00 €“).
   const tokens: string[] = [];
@@ -215,12 +215,15 @@ function parsePositionLine(line: string): ParsedQuoteLine | null {
   // Passt Menge × Preis zum Gesamtpreis (auch mit Rabatt in % dazwischen)?
   const discount = tokens.slice(price.i + 1, total.i).find((t) => /%$/.test(t));
   const factor = discount ? 1 - (parseAmount(discount.replace('%', '')) ?? 0) / 100 : 1;
-  let unitPrice = price.v;
   if (!close(quantity * price.v * factor, total.v)) {
     // Preis pro 100 Stück o. ä. und andere Formen lassen wir lieber weg.
     return null;
   }
-  if (discount) unitPrice = Math.round(price.v * factor * 10000) / 10000;
+  // Bestellungen rechnen mit Cent-Beträgen: rabattierten Einzelpreis auf 2 Stellen runden
+  // und prüfen, ob Menge × Einzelpreis dann noch den Gesamtpreis des Angebots ergibt.
+  const unitPrice = discount ? Math.round(price.v * factor * 100) / 100 : price.v;
+  const lineTotal = Math.round(quantity * unitPrice * 100) / 100;
+  const mismatch = Math.abs(lineTotal - total.v) >= 0.005 ? { lineTotal, quoted: total.v } : null;
   let head = tokens.slice(0, qtyIdx);
   let position: number | null = null;
   if (head.length && /^\d{1,4}(?:\.\d{1,3})?\.?$/.test(head[0])) {
@@ -234,8 +237,10 @@ function parsePositionLine(line: string): ParsedQuoteLine | null {
   }
   const description = head.join(' ').replace(/\s+/g, ' ').trim();
   if (!description || /^(?:pos|menge|anzahl|einzelpreis|gesamt)/i.test(description)) return null;
-  return { position, part_number: partNumber, description, long_text: null, quantity, unit, unit_price_net: unitPrice, total_net: total.v };
+  return { line: { position, part_number: partNumber, description, long_text: null, quantity, unit, unit_price_net: unitPrice, total_net: lineTotal }, mismatch };
 }
+
+const eurText = (v: number) => `${v.toFixed(2).replace('.', ',')} €`;
 
 /** Wertet die Textzeilen eines Angebots aus. */
 export function parseQuoteText(lines: string[]): ParsedQuote {
@@ -257,11 +262,15 @@ export function parseQuoteText(lines: string[]): ParsedQuote {
   for (const raw of lines) {
     const line = raw.trim();
     if (!line) continue;
-    const pos = parsePositionLine(line);
-    if (pos) {
+    const parsed = parsePositionLine(line);
+    if (parsed) {
       flush();
+      const pos = parsed.line;
       current = pos;
       items.push(pos);
+      if (parsed.mismatch) {
+        warnings.push(`Position ${pos.position ?? items.length} („${pos.description}“): ${String(pos.quantity).replace('.', ',')} × ${eurText(pos.unit_price_net)} ergibt ${eurText(parsed.mismatch.lineTotal)}, das Angebot nennt ${eurText(parsed.mismatch.quoted)} – Rundungsdifferenz durch Rabatt, bitte Preis prüfen.`);
+      }
       continue;
     }
     if (!current) continue;

@@ -69,6 +69,16 @@ describe('Angebot auslesen', () => {
     expect(q.warnings[0]).toMatch(/1332,00 €.*2232,00 €/);
   });
 
+  it('rundet rabattierte Einzelpreise auf Cent und meldet die Differenz zum Angebot', () => {
+    const q = parseQuoteText([
+      'Angebot AN-2000 vom 03.11.2026',
+      '1   Schraube M8   100 Stk   19,99 €   10 %   1.799,10 €',
+      'Nettobetrag   1.799,10 €',
+    ]);
+    expect(q.lines[0]).toMatchObject({ quantity: 100, unit_price_net: 17.99, total_net: 1799 });
+    expect(q.warnings[0]).toMatch(/Position 1.*100 × 17,99 € ergibt 1799,00 €.*1799,10 €/);
+  });
+
   it('meldet Scans ohne Text', () => {
     expect(parseQuoteText(['', ' ']).warnings[0]).toMatch(/Scan/);
   });

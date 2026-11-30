@@ -141,6 +141,14 @@ function validate(db: DB, input: DeliveryNoteInput) {
       throw new Error('Das Projekt gehört zu einem anderen Kunden');
     }
   }
+  // Eine übernommene Auftragsbestätigung muss zum Projekt (und damit zum Kunden) des Lieferscheins gehören,
+  // sonst würden Liefermengen gegen die AB eines anderen Kunden gezählt.
+  const sourceId = text(input.source_sevdesk_order_id);
+  if (sourceId) {
+    const linked = projectId
+      && db.prepare(`SELECT 1 FROM project_documents WHERE project_id = ? AND sevdesk_type = 'Order' AND sevdesk_id = ?`).get(projectId, sourceId);
+    if (!linked) throw new Error('Die übernommene Auftragsbestätigung gehört nicht zum gewählten Projekt – bitte Positionen erneut übernehmen');
+  }
   if (input.note_date && !/^\d{4}-\d{2}-\d{2}$/.test(input.note_date)) throw new Error('Lieferdatum ungültig');
   if (!input.lines?.length) throw new Error('Der Lieferschein braucht mindestens eine Position');
   const lines = input.lines.map((l, i) => {
@@ -156,7 +164,7 @@ function validate(db: DB, input: DeliveryNoteInput) {
       long_text: l.long_text?.replace(/\s+$/, '') || null,
       quantity,
       unit: text(l.unit),
-      source_pos_id: text(l.source_pos_id),
+      source_pos_id: sourceId ? text(l.source_pos_id) : null,
     };
   });
   return { projectId, lines };

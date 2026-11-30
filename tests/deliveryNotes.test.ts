@@ -113,8 +113,16 @@ describe('Lieferscheine', () => {
     expect(pos[0]).toMatchObject({ article_id: art, part_number: 'SP-1' });
     expect(pos[1]).toMatchObject({ unit: 'Stk', long_text: 'Grundplatte S355\n• gefräst' });
 
+    const p = createProject(db, { name: 'Bassum', customer_contact_id: c });
+    db.prepare(`INSERT INTO project_documents (project_id, sevdesk_type, sevdesk_id, kind, number) VALUES (?, 'Order', '10', 'AB', 'AB-1042')`).run(p.id);
+    const other = customer('Andere AG');
+    // AB eines anderen Projekts/Kunden darf nicht als Quelle dienen
+    expect(() => createDeliveryNote(db, { customer_contact_id: other, source_sevdesk_order_id: '10', lines: [{ ...pos[0], quantity: 1 }] })).toThrow(/gehört nicht/);
+    // ohne AB-Bezug werden Positions-IDs verworfen
+    expect(createDeliveryNote(db, { customer_contact_id: c, lines: [{ ...pos[0], quantity: 1 }] }).lines[0].source_pos_id).toBeNull();
+
     const first = createDeliveryNote(db, {
-      customer_contact_id: c, source_sevdesk_order_id: '10', source_order_number: 'AB-1042',
+      customer_contact_id: c, project_id: p.id, source_sevdesk_order_id: '10', source_order_number: 'AB-1042',
       lines: [{ ...pos[0], quantity: 12 }, { ...pos[1], quantity: 2 }],
     });
     // Entwürfe zählen noch nicht als geliefert

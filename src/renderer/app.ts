@@ -834,11 +834,21 @@ async function deliveryNoteView(id: number | null) {
   const showSource = () => { sourceLabel.textContent = source.number ? `Positionen aus ${source.number}` : ''; };
   showSource();
   // Kunde aus dem Projekt übernehmen
+  // Wechselt Kunde oder Projekt, passt eine übernommene AB nicht mehr – Bezug und Positions-IDs lösen.
+  const dropSource = () => {
+    if (!source.id) return;
+    source = { id: null, number: null };
+    tbody.querySelectorAll('tr').forEach((tr) => tr.setAttribute('data-pos', ''));
+    showSource();
+    toast('Bezug zur Auftragsbestätigung gelöst – Positionen bleiben als freie Positionen stehen');
+  };
   project.addEventListener('change', () => {
     const p = projects.find((x) => String(x.id) === project.value);
     if (p?.customer_contact_id && !customer.value) customer.value = String(p.customer_contact_id);
+    dropSource();
     void loadSources();
   });
+  customer.addEventListener('change', dropSource);
 
   // Positionen
   const tbody = h('tbody', {});
