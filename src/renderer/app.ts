@@ -200,7 +200,7 @@ async function orderDetailView(id: number | null) {
 }
 
 function orderEditor(order: any | null, suppliers: any[], articles: any[]) {
-  if (!suppliers.some((s) => !s.deleted_in_sevdesk)) {
+  if (!order && !suppliers.some((s) => !s.deleted_in_sevdesk)) {
     return h('div', {}, h('h1', {}, 'Neue Bestellung'),
       h('p', {}, 'Es gibt noch keine Lieferanten. Synchronisiere mit SevDesk oder lege einen Lieferanten an.'),
       h('button', { onclick: () => go('suppliers') }, 'Zu den Lieferanten'));
