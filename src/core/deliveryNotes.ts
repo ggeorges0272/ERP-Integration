@@ -209,18 +209,18 @@ export function deleteDeliveryDraft(db: DB, id: number): void {
   db.prepare('DELETE FROM delivery_notes WHERE id = ?').run(id);
 }
 
-/** Bucht Lagerbewegungen für Lagerartikel (Abgang beim Ausstellen, Rückbuchung beim Stornieren). */
-function bookStock(db: DB, note: DeliveryNoteDetail, sign: 1 | -1, reason: string) {
+/** Bucht den Lagerabgang für Lagerartikel beim Ausstellen. */
+function bookStock(db: DB, note: DeliveryNoteDetail) {
   const byArticle = new Map<number, { delta: number; movementIds: number[] }>();
   for (const l of note.lines) {
     if (!l.article_id) continue;
     const a = getArticle(db, l.article_id);
     if (!a.is_stock_item || !a.stock_enabled) continue;
-    const delta = sign * -l.quantity;
+    const delta = -l.quantity;
     const movementId = Number(
       db
         .prepare(`INSERT INTO stock_movements (article_id, quantity, reason, reference_type, reference_id) VALUES (?, ?, ?, 'delivery_note', ?)`)
-        .run(l.article_id, delta, reason, note.id).lastInsertRowid,
+        .run(l.article_id, delta, 'delivery_note', note.id).lastInsertRowid,
     );
     db.prepare(`UPDATE articles SET stock = stock + ?, updated_at = datetime('now') WHERE id = ?`).run(delta, l.article_id);
     const agg = byArticle.get(l.article_id) ?? { delta: 0, movementIds: [] };
@@ -231,6 +231,30 @@ function bookStock(db: DB, note: DeliveryNoteDetail, sign: 1 | -1, reason: strin
   for (const [articleId, agg] of byArticle) enqueue(db, 'stock_delta', { articleId, delta: agg.delta, movementIds: agg.movementIds });
 }
 
+/**
+ * Bucht beim Stornieren genau die Abgänge zurück, die beim Ausstellen gebucht wurden – unabhängig davon,
+ * ob ein Artikel inzwischen anders geführt wird.
+ */
+function reverseStock(db: DB, noteId: number) {
+  const booked = db
+    .prepare(
+      `SELECT article_id, SUM(quantity) AS qty FROM stock_movements
+       WHERE reference_type = 'delivery_note' AND reference_id = ? AND reason = 'delivery_note' GROUP BY article_id`,
+    )
+    .all(noteId) as { article_id: number; qty: number }[];
+  for (const b of booked) {
+    if (!b.qty) continue;
+    const delta = -b.qty;
+    const movementId = Number(
+      db
+        .prepare(`INSERT INTO stock_movements (article_id, quantity, reason, reference_type, reference_id) VALUES (?, ?, 'delivery_note_cancelled', 'delivery_note', ?)`)
+        .run(b.article_id, delta, noteId).lastInsertRowid,
+    );
+    db.prepare(`UPDATE articles SET stock = stock + ?, updated_at = datetime('now') WHERE id = ?`).run(delta, b.article_id);
+    enqueue(db, 'stock_delta', { articleId: b.article_id, delta, movementIds: [movementId] });
+  }
+}
+
 /** Entwurf → ausgestellt: fortlaufende Nummer, Lieferdatum, Lagerabgang. */
 export function issueDeliveryNote(db: DB, id: number, today = isoToday()): DeliveryNoteDetail {
   const note = getDeliveryNote(db, id);
@@ -239,7 +263,7 @@ export function issueDeliveryNote(db: DB, id: number, today = isoToday()): Deliv
     const date = note.note_date ?? today;
     const number = takeNumber(db, date);
     db.prepare(`UPDATE delivery_notes SET status = 'issued', number = ?, note_date = ?, updated_at = datetime('now') WHERE id = ?`).run(number, date, id);
-    bookStock(db, note, 1, 'delivery_note');
+    bookStock(db, note);
     logEvent(db, 'delivery.issued', `Lieferschein ${number} ausgestellt`, { id });
   })();
   return getDeliveryNote(db, id);
@@ -251,7 +275,7 @@ export function cancelDeliveryNote(db: DB, id: number): DeliveryNoteDetail {
   if (note.status !== 'issued') throw new Error('Nur ausgestellte Lieferscheine können storniert werden');
   db.transaction(() => {
     db.prepare(`UPDATE delivery_notes SET status = 'cancelled', updated_at = datetime('now') WHERE id = ?`).run(id);
-    bookStock(db, note, -1, 'delivery_note_cancelled');
+    reverseStock(db, note.id);
     logEvent(db, 'delivery.cancelled', `Lieferschein ${note.number} storniert`, { id });
   })();
   return getDeliveryNote(db, id);

@@ -72,6 +72,20 @@ describe('Lieferscheine', () => {
     expect(listDeliveryNotes(db).map((n) => n.number)).toEqual(['LS-2026-0121', 'LS-2026-0120']);
   });
 
+  it('bucht beim Stornieren genau den gebuchten Abgang zurück, auch wenn sich die Lagerführung geändert hat', () => {
+    const c = customer();
+    const tracked = stockArticle('501', 10);
+    const untracked = stockArticle('502', 5);
+    db.prepare('UPDATE articles SET is_stock_item = 0 WHERE id = ?').run(untracked);
+    const n = issueDeliveryNote(db, createDeliveryNote(db, { customer_contact_id: c, lines: [{ article_id: tracked, quantity: 3 }, { article_id: untracked, quantity: 2 }] }).id);
+    expect(getArticle(db, tracked).stock).toBe(7);
+    db.prepare('UPDATE articles SET is_stock_item = 0 WHERE id = ?').run(tracked);
+    db.prepare('UPDATE articles SET is_stock_item = 1 WHERE id = ?').run(untracked);
+    cancelDeliveryNote(db, n.id);
+    expect(getArticle(db, tracked).stock).toBe(10);
+    expect(getArticle(db, untracked).stock).toBe(5);
+  });
+
   it('prüft Kunde, Projekt und Positionen', () => {
     const a = customer();
     const b = customer('Andere AG');
