@@ -272,6 +272,30 @@ describe('Bestellung nach Vorlage', () => {
 });
 
 describe('PDF', () => {
+  it('zeigt die Webseite wie auf dem Briefpapier', async () => {
+    const { displayWebsite } = await import('../src/core/pdf');
+    expect(displayWebsite('https://robo-tegg.de/')).toBe('www.robo-tegg.de');
+    expect(displayWebsite('http://www.robo-tegg.de')).toBe('www.robo-tegg.de');
+    expect(displayWebsite('https://shop.robo-tegg.de/')).toBe('shop.robo-tegg.de');
+  });
+
+  it('erzeugt eine Vorschau der Vorlage auch ohne Bestellung, mit Logo', async () => {
+    const { ErpService } = await import('../src/core/service');
+    const { writeFileSync, mkdtempSync } = await import('node:fs');
+    const { join } = await import('node:path');
+    const { tmpdir } = await import('node:os');
+    const svc = new ErpService(db, { get: () => undefined, set: () => {} });
+    expect(svc.orderLogoPreview()).toBe('');
+    const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==', 'base64');
+    const file = join(mkdtempSync(join(tmpdir(), 'erp-')), 'logo.png');
+    writeFileSync(file, png);
+    svc.setOrderLogo(file);
+    expect(svc.orderLogoPreview()).toMatch(/^data:image\/png;base64,/);
+    const pdf = await svc.templatePreviewPdf();
+    expect(pdf.subarray(0, 4).toString()).toBe('%PDF');
+    expect(pdf.toString('latin1')).toMatch(/\/Subtype \/Image/);
+  });
+
   it('erzeugt ein gültiges PDF', async () => {
     const { s, a } = setup();
     const o = createOrder(db, { supplier_id: s.id, notes: 'Bitte anliefern an Tor 2', lines: [{ article_id: a.id, quantity: 5 }] });

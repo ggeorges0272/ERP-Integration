@@ -10,6 +10,7 @@ interface ErpBridge {
   openDataFile(file: string): Promise<boolean>;
   pickOrderLogo(): Promise<string | null>;
   clearOrderLogo(): Promise<boolean>;
+  previewOrderPdf(orderId: number | null): Promise<boolean>;
 }
 // Nicht "erp" nennen: contextBridge legt window.erp als globale Bindung an.
 const api = (window as unknown as { erp: ErpBridge }).erp;
@@ -362,6 +363,12 @@ function orderEditor(order: any | null, suppliers: any[], articles: any[]) {
     totalsBox,
     h('div', { class: 'toolbar' },
       h('button', { onclick: async () => { const r = await save(); if (r) go('order', r.id); } }, 'Speichern'),
+      h('button', { class: 'secondary', onclick: async () => {
+        const r = await save();
+        if (!r) return;
+        await run(() => api.previewOrderPdf(r.id));
+        if (!order) go('order', r.id); // neuer Entwurf: ab jetzt bearbeiten statt neu anlegen
+      } }, 'Vorschau'),
       h('button', { onclick: async () => {
         const r = await save();
         if (!r) return;
@@ -427,6 +434,7 @@ function orderReadonly(o: any) {
 
   return h('div', {},
     h('div', { class: 'toolbar' }, h('h1', { class: 'm0' }, `Bestellung ${o.number}`), badge(o.status), h('div', { class: 'spacer' }),
+      h('button', { class: 'secondary', onclick: () => run(() => api.previewOrderPdf(o.id)) }, 'Vorschau'),
       h('button', { class: 'secondary', onclick: () => run(() => api.saveOrderPdf(o.id)) }, 'PDF speichern'),
       o.status === 'ordered' && h('button', { class: 'danger', onclick: async () => { if (await run(() => api.call('cancelOrder', o.id), 'Storniert')) go('order', o.id); } }, 'Stornieren'),
       h('button', { class: 'secondary', onclick: () => go('orders') }, 'Zurück')),
@@ -673,7 +681,9 @@ async function syncView() {
 // ---------------------------------------------------------------------------
 
 async function settingsView() {
-  const [s, lic, nextNo] = await Promise.all([api.call('getSettings'), api.call('licenseStatus'), api.call('nextOrderNumber')]);
+  const [s, lic, nextNo, logoUrl] = await Promise.all([
+    api.call('getSettings'), api.call('licenseStatus'), api.call('nextOrderNumber'), api.call<string>('orderLogoPreview'),
+  ]);
   const token = h('input', { type: 'password', placeholder: s.hasToken ? '•••••••• (hinterlegt)' : 'API-Token aus SevDesk' });
   const inp = (name: string, extra: Record<string, any> = {}) => h('input', { name, value: s[name] ?? '', ...extra });
   // Firmendaten kommen aus SevDesk (Einstellungen › Unternehmen). Gesperrt ist nur, was SevDesk tatsächlich liefert;
@@ -731,7 +741,13 @@ async function settingsView() {
     field('Abgleich alle … Minuten', inp('sync_interval_minutes', { type: 'number', min: '5', placeholder: '15' })),
     field('API-Adresse (nur für Tests ändern)', inp('sevdesk_base_url', { placeholder: 'https://my.sevdesk.de/api/v1' })));
   const d = s.orderTemplateDefaults ?? {};
-  const logoLabel = h('span', { class: 'muted small' }, s.orderLogoFile ? fileName(s.orderLogoFile) : 'kein Logo');
+  const logoLabel = h('span', { class: 'muted small' }, s.orderLogoFile ? fileName(s.orderLogoFile) : 'Noch kein Logo gewählt – das Bestellschreiben erscheint ohne Logo.');
+  const logoImg = h('img', { class: 'logo-preview', alt: 'Logo', src: logoUrl || undefined, hidden: !logoUrl });
+  const refreshLogo = async () => {
+    const url = await api.call<string>('orderLogoPreview');
+    if (url) logoImg.setAttribute('src', url); else logoImg.removeAttribute('src');
+    logoImg.hidden = !url;
+  };
   const tpl = h('div', { class: 'form' },
     field('Besteller', inp('order_buyer_name', { placeholder: d.buyerName || 'Name' })),
     field('Telefon Besteller', inp('order_buyer_phone', { placeholder: d.buyerPhone || '' })),
@@ -775,9 +791,13 @@ async function settingsView() {
     h('div', { class: 'card' }, h('h2', { class: 'mt0' }, 'Bestellvorlage'),
       h('p', { class: 'muted small' }, 'So sieht das Bestellschreiben an den Lieferanten aus. Leere Felder nutzen den grauen Vorschlag. Konditionen übernimmt jede neue Bestellung aus der letzten beim selben Lieferanten, sonst diese Standardwerte.'),
       h('div', { class: 'toolbar' },
-        h('button', { class: 'secondary', onclick: async () => { const f = await run(() => api.pickOrderLogo()); if (f) logoLabel.textContent = fileName(f); } }, 'Logo wählen'),
-        h('button', { class: 'secondary', onclick: async () => { if (await run(() => api.clearOrderLogo())) logoLabel.textContent = 'kein Logo'; } }, 'Logo entfernen'),
-        logoLabel),
+        h('button', { class: 'secondary', onclick: async () => { const f = await run(() => api.pickOrderLogo()); if (f) { logoLabel.textContent = fileName(f); await refreshLogo(); } } }, 'Logo wählen'),
+        h('button', { class: 'secondary', onclick: async () => { if (await run(() => api.clearOrderLogo())) { logoLabel.textContent = 'Kein Logo'; await refreshLogo(); } } }, 'Logo entfernen'),
+        logoImg, logoLabel,
+        h('div', { class: 'spacer' }),
+        h('button', { class: 'secondary', onclick: async () => {
+          if (await run(async () => (await api.call('saveSettings', readForm(tpl)), true))) await run(() => api.previewOrderPdf(null));
+        } }, 'Speichern & Vorschau')),
       h('div', { class: 'mt' }, tpl)),
     h('div', { class: 'toolbar' }, h('button', { onclick: () => {
       const companyValues = Object.fromEntries(Object.entries(readForm(company)).filter(([k]) => !locked.has(k)));

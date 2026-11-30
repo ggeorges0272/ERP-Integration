@@ -1,5 +1,6 @@
 import { app, BrowserWindow, dialog, ipcMain, safeStorage, shell } from 'electron';
-import { copyFileSync, mkdirSync, writeFileSync } from 'node:fs';
+import { copyFileSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { pathToFileURL } from 'node:url';
 import { basename, join, resolve, sep } from 'node:path';
 import { getSetting, openDatabase, setSetting, DB } from '../core/db';
 import { ErpService, IPC_METHODS, TokenStore } from '../core/service';
@@ -151,6 +152,32 @@ app.whenReady().then(() => {
     if (file) service.setOrderLogo(file);
     return file;
   });
+  // Vorschau im eigenen Fenster (eingebauter PDF-Betrachter); orderId null = Bestellvorlage mit Beispiel.
+  ipcMain.handle('erp:previewOrderPdf', async (e, orderId: number | null) => {
+    const pdf = orderId ? await service.orderPdf(orderId) : await service.templatePreviewPdf();
+    const file = join(app.getPath('temp'), `ERP-Vorschau-${Date.now()}.pdf`);
+    writeFileSync(file, pdf);
+    const parent = BrowserWindow.fromWebContents(e.sender) ?? undefined;
+    const preview = new BrowserWindow({
+      width: 900,
+      height: 1100,
+      parent,
+      title: orderId ? `Vorschau Bestellung ${service.getOrder(orderId).number}` : 'Vorschau Bestellvorlage',
+      webPreferences: { plugins: true, sandbox: true, contextIsolation: true, nodeIntegration: false },
+    });
+    preview.setMenuBarVisibility(false);
+    preview.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+    preview.on('closed', () => {
+      try {
+        rmSync(file, { force: true });
+      } catch {
+        /* Datei noch gesperrt: bleibt im Temp-Ordner */
+      }
+    });
+    await preview.loadURL(pathToFileURL(file).href);
+    return true;
+  });
+
   ipcMain.handle('erp:clearOrderLogo', () => (service.setOrderLogo(null), true));
 
   createWindow();
