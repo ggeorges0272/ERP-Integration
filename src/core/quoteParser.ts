@@ -219,9 +219,9 @@ function parsePositionLine(line: string): { line: ParsedQuoteLine; mismatch: { l
     // Preis pro 100 Stück o. ä. und andere Formen lassen wir lieber weg.
     return null;
   }
-  // Bestellungen rechnen mit Cent-Beträgen: rabattierten Einzelpreis auf 2 Stellen runden
+  // Bestellungen rechnen mit Cent-Beträgen: Einzelpreis (ggf. nach Rabatt) auf 2 Stellen runden
   // und prüfen, ob Menge × Einzelpreis dann noch den Gesamtpreis des Angebots ergibt.
-  const unitPrice = discount ? Math.round(price.v * factor * 100) / 100 : price.v;
+  const unitPrice = Math.round(price.v * factor * 100) / 100;
   const lineTotal = Math.round(quantity * unitPrice * 100) / 100;
   const mismatch = Math.abs(lineTotal - total.v) >= 0.005 ? { lineTotal, quoted: total.v } : null;
   let head = tokens.slice(0, qtyIdx);
@@ -269,7 +269,7 @@ export function parseQuoteText(lines: string[]): ParsedQuote {
       current = pos;
       items.push(pos);
       if (parsed.mismatch) {
-        warnings.push(`Position ${pos.position ?? items.length} („${pos.description}“): ${String(pos.quantity).replace('.', ',')} × ${eurText(pos.unit_price_net)} ergibt ${eurText(parsed.mismatch.lineTotal)}, das Angebot nennt ${eurText(parsed.mismatch.quoted)} – Rundungsdifferenz durch Rabatt, bitte Preis prüfen.`);
+        warnings.push(`Position ${pos.position ?? items.length} („${pos.description}“): ${String(pos.quantity).replace('.', ',')} × ${eurText(pos.unit_price_net)} ergibt ${eurText(parsed.mismatch.lineTotal)}, das Angebot nennt ${eurText(parsed.mismatch.quoted)} – Rundungsdifferenz (Rabatt oder Preis mit mehr als 2 Nachkommastellen), bitte Preis prüfen.`);
       }
       continue;
     }

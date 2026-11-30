@@ -79,6 +79,12 @@ describe('Angebot auslesen', () => {
     expect(q.warnings[0]).toMatch(/Position 1.*100 × 17,99 € ergibt 1799,00 €.*1799,10 €/);
   });
 
+  it('rundet auch Einzelpreise mit mehr als 2 Nachkommastellen ohne Rabatt', () => {
+    const q = parseQuoteText(['Angebot AN-2001', '1   Schrauben M8   100 Stk   0,1250   12,50']);
+    expect(q.lines[0]).toMatchObject({ unit_price_net: 0.13, total_net: 13 });
+    expect(q.warnings[0]).toMatch(/100 × 0,13 € ergibt 13,00 €.*12,50 €/);
+  });
+
   it('meldet Scans ohne Text', () => {
     expect(parseQuoteText(['', ' ']).warnings[0]).toMatch(/Scan/);
   });
