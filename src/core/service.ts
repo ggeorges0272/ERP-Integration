@@ -5,6 +5,7 @@ import * as pj from './projects';
 import * as sc from './schedule';
 import * as mail from './mail';
 import * as dn from './deliveryNotes';
+import * as ts from './timesheets';
 import { extractPdfLines, matchSupplier, parseQuoteText } from './quoteParser';
 import { outboxSummary, retryFailed } from './outbox';
 import {
@@ -66,6 +67,7 @@ export const EDITABLE_SETTINGS = [
   'smtp_port',
   'smtp_security',
   'smtp_user',
+  'default_hourly_cost',
   'sync_interval_minutes',
   'sevdesk_base_url',
 ] as const;
@@ -248,6 +250,21 @@ export class ErpService {
   linkProjectDocument = (projectId: number, doc: ReturnType<typeof pj.toDocument>) => pj.linkDocument(this.db, projectId, doc);
   unlinkProjectDocument = (documentId: number) => (pj.unlinkDocument(this.db, documentId), true);
   setProjectDocumentCounts = (documentId: number, counts: boolean) => (pj.setDocumentCounts(this.db, documentId, counts), true);
+
+  // --- Zeiterfassung ------------------------------------------------------------------
+  listEmployees = (opts?: { activeOnly?: boolean }) => ts.listEmployees(this.db, opts);
+  saveEmployee = (input: Parameters<typeof ts.saveEmployee>[1]) => ts.saveEmployee(this.db, input);
+  deleteEmployee = (id: number) => ts.deleteEmployee(this.db, id);
+  timeActivities = () => {
+    const used = (this.db.prepare(`SELECT DISTINCT activity FROM time_entries WHERE activity != ''`).all() as { activity: string }[]).map((r) => r.activity);
+    return [...new Set([...ts.DEFAULT_ACTIVITIES, ...used])];
+  };
+  listTimeEntries = (filter?: Parameters<typeof ts.listTimeEntries>[1]) => ts.listTimeEntries(this.db, filter);
+  addTimeEntry = (input: ts.TimeEntryInput) => (this.requireWrite(), ts.addTimeEntry(this.db, input));
+  updateTimeEntry = (id: number, input: ts.TimeEntryInput) => ts.updateTimeEntry(this.db, id, input);
+  deleteTimeEntry = (id: number) => (ts.deleteTimeEntry(this.db, id), true);
+  weekSheet = (employeeId: number, date: string) => ts.weekSheet(this.db, employeeId, date);
+  setWeekCell = (input: Parameters<typeof ts.setWeekCell>[1]) => (this.requireWrite(), ts.setWeekCell(this.db, input));
 
   nextOrderNumber = () => po.peekNextOrderNumber(this.db);
   setNextOrderNumber = (next: number) => po.setNextOrderNumber(this.db, next);
@@ -505,6 +522,8 @@ export const IPC_METHODS = [
   'listProjects', 'getProject', 'createProject', 'updateProject', 'setProjectStatus', 'deleteProject', 'setOrderProject',
   'setInvoiceProject', 'addProjectCost', 'deleteProjectCost', 'projectDocuments', 'linkProjectDocument', 'unlinkProjectDocument',
   'setProjectDocumentCounts',
+  'listEmployees', 'saveEmployee', 'deleteEmployee', 'timeActivities', 'listTimeEntries', 'addTimeEntry', 'updateTimeEntry',
+  'deleteTimeEntry', 'weekSheet', 'setWeekCell',
   'listOrders', 'getOrder', 'orderDefaults', 'nextOrderNumber', 'setNextOrderNumber', 'orderLogoPreview', 'supplierContactPersons', 'createOrder', 'updateOrder', 'deleteDraft', 'placeOrder', 'cancelOrder',
   'listDeliveryNotes', 'getDeliveryNote', 'createDeliveryNote', 'updateDeliveryNote', 'deleteDeliveryDraft', 'issueDeliveryNote',
   'cancelDeliveryNote', 'deliveryDefaults', 'nextDeliveryNumber', 'setNextDeliveryNumber', 'deliverySourcePositions',

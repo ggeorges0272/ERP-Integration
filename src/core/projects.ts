@@ -1,6 +1,7 @@
 import { DB, getSetting, logEvent, setSetting } from './db';
 import { round, SevdeskClient, SevdeskSalesDocument } from './sevdesk/client';
 import { deliveryInfo, DeliveryInfo } from './schedule';
+import { projectHours, ProjectHours } from './timesheets';
 
 /**
  * Projekte = Kundenaufträge mit Nachkalkulation.
@@ -18,6 +19,9 @@ export interface Project {
   customer_contact_id: number | null;
   status: ProjectStatus;
   notes: string | null;
+  /** Geplante eigene Stunden und Satz dafür (leer = Standardsatz aus den Einstellungen). */
+  planned_hours: number | null;
+  planned_hourly_cost: number | null;
   created_at: string;
 }
 
@@ -57,6 +61,11 @@ export interface ProjectFigures {
   marginActual: number;
   marginPlanPct: number | null;
   marginActualPct: number | null;
+  /** Eigene Stunden (in costPlan/costActual enthalten). */
+  hoursPlan: number | null;
+  hoursActual: number;
+  laborPlan: number;
+  laborActual: number;
 }
 
 export interface ProjectListItem extends Project {
@@ -89,6 +98,7 @@ export interface ProjectDetail extends ProjectListItem {
   orders: ProjectOrder[];
   supplierInvoices: ProjectInvoice[];
   costs: ProjectCost[];
+  hours: ProjectHours;
 }
 
 export const DOC_KIND_LABEL: Record<string, string> = {
@@ -174,6 +184,15 @@ export interface ProjectInput {
   name: string;
   customer_contact_id?: number | null;
   notes?: string | null;
+  planned_hours?: number | null;
+  planned_hourly_cost?: number | null;
+}
+
+function optionalNumber(v: unknown, label: string): number | null {
+  if (v === null || v === undefined || v === '') return null;
+  const n = Number(v);
+  if (!Number.isFinite(n) || n < 0) throw new Error(`${label} ungültig`);
+  return round(n, 2);
 }
 
 function validateProject(db: DB, input: ProjectInput) {
@@ -181,7 +200,13 @@ function validateProject(db: DB, input: ProjectInput) {
   if (!name) throw new Error('Bitte einen Projektnamen angeben');
   const customer = input.customer_contact_id ? Number(input.customer_contact_id) : null;
   if (customer && !db.prepare('SELECT 1 FROM contacts WHERE id = ?').get(customer)) throw new Error('Kunde nicht gefunden');
-  return { name, customer, notes: input.notes?.trim() || null };
+  return {
+    name,
+    customer,
+    notes: input.notes?.trim() || null,
+    planned_hours: optionalNumber(input.planned_hours, 'Plan-Stunden'),
+    planned_hourly_cost: optionalNumber(input.planned_hourly_cost, 'Stundensatz'),
+  };
 }
 
 export function createProject(db: DB, input: ProjectInput): ProjectDetail {
@@ -189,8 +214,8 @@ export function createProject(db: DB, input: ProjectInput): ProjectDetail {
   const id = db.transaction(() => {
     const number = nextProjectNumber(db);
     const r = db
-      .prepare('INSERT INTO projects (number, name, customer_contact_id, notes) VALUES (?, ?, ?, ?)')
-      .run(number, v.name, v.customer, v.notes);
+      .prepare('INSERT INTO projects (number, name, customer_contact_id, notes, planned_hours, planned_hourly_cost) VALUES (?, ?, ?, ?, ?, ?)')
+      .run(number, v.name, v.customer, v.notes, v.planned_hours, v.planned_hourly_cost);
     logEvent(db, 'project.created', `Projekt ${number} angelegt`, { id: Number(r.lastInsertRowid) });
     return Number(r.lastInsertRowid);
   })();
@@ -203,12 +228,9 @@ export function updateProject(db: DB, id: number, input: ProjectInput): ProjectD
   if (p.customer_contact_id !== v.customer && countRows(db, 'project_documents', id) > 0) {
     throw new Error('Der Kunde kann nicht mehr gewechselt werden, solange SevDesk-Belege verknüpft sind');
   }
-  db.prepare(`UPDATE projects SET name = ?, customer_contact_id = ?, notes = ?, updated_at = datetime('now') WHERE id = ?`).run(
-    v.name,
-    v.customer,
-    v.notes,
-    id,
-  );
+  db.prepare(
+    `UPDATE projects SET name = ?, customer_contact_id = ?, notes = ?, planned_hours = ?, planned_hourly_cost = ?, updated_at = datetime('now') WHERE id = ?`,
+  ).run(v.name, v.customer, v.notes, v.planned_hours, v.planned_hourly_cost, id);
   return getProject(db, id);
 }
 
@@ -226,6 +248,12 @@ export function deleteProject(db: DB, id: number): void {
     (db.prepare('SELECT COUNT(*) AS n FROM purchase_orders WHERE project_id = ?').get(id) as { n: number }).n +
     (db.prepare('SELECT COUNT(*) AS n FROM supplier_invoices WHERE project_id = ?').get(id) as { n: number }).n;
   if (used) throw new Error('Dem Projekt sind noch Bestellungen oder Rechnungen zugeordnet');
+  if ((db.prepare('SELECT COUNT(*) AS n FROM time_entries WHERE project_id = ?').get(id) as { n: number }).n) {
+    throw new Error('Auf das Projekt sind noch Stunden gebucht');
+  }
+  if ((db.prepare('SELECT COUNT(*) AS n FROM delivery_notes WHERE project_id = ?').get(id) as { n: number }).n) {
+    throw new Error('Dem Projekt sind noch Lieferscheine zugeordnet');
+  }
   db.prepare('DELETE FROM projects WHERE id = ?').run(id);
 }
 
@@ -448,8 +476,13 @@ function figures(db: DB, projectId: number): ProjectFigures {
   const ordersNet = orders.reduce((s, o) => s + Math.max(o.net, o.invoiced), 0);
   const costOpen = orders.reduce((s, o) => s + Math.max(0, o.net - o.invoiced), 0);
 
-  const costPlan = round(ordersNet + invoicesWithoutOrder + extraAll, 2);
-  const costActual = round(invoiceCost + extraActual, 2);
+  // Eigene Stunden: Ist = gebuchte Stunden × Satz; Plan = geplante Stunden, mindestens aber das bereits Gebuchte
+  // (wie bei Bestellungen: wird der Plan überschritten, rechnet die Prognose mit dem Ist weiter).
+  const hours = projectHours(db, projectId);
+  const laborPlan = Math.max(hours.laborPlan ?? 0, hours.laborActual);
+
+  const costPlan = round(ordersNet + invoicesWithoutOrder + extraAll + laborPlan, 2);
+  const costActual = round(invoiceCost + extraActual + hours.laborActual, 2);
   const rp = round(revenuePlan, 2);
   const ra = round(revenueActual, 2);
   const pct = (m: number, r: number) => (r ? round((m / r) * 100, 1) : null);
@@ -463,6 +496,10 @@ function figures(db: DB, projectId: number): ProjectFigures {
     marginActual: round(ra - costActual, 2),
     marginPlanPct: pct(rp - costPlan, rp),
     marginActualPct: pct(ra - costActual, ra),
+    hoursPlan: hours.hoursPlan,
+    hoursActual: hours.hoursActual,
+    laborPlan: round(laborPlan, 2),
+    laborActual: hours.laborActual,
   };
 }
 
@@ -510,5 +547,6 @@ export function getProject(db: DB, id: number): ProjectDetail {
       )
       .all(id) as ProjectInvoice[],
     costs: db.prepare('SELECT * FROM project_costs WHERE project_id = ? ORDER BY cost_date, id').all(id) as ProjectCost[],
+    hours: projectHours(db, id),
   };
 }

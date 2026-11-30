@@ -47,6 +47,7 @@ function h<K extends keyof HTMLElementTagNameMap>(
 
 const eur = (n: number) => (n ?? 0).toLocaleString('de-DE', { style: 'currency', currency: 'EUR' });
 const num = (n: number) => (n ?? 0).toLocaleString('de-DE', { maximumFractionDigits: 3 });
+const hrs = (n: number | null | undefined) => `${(n ?? 0).toLocaleString('de-DE', { maximumFractionDigits: 2 })} h`;
 const deDate = (iso?: string | null) => (iso ? iso.slice(0, 10).split('-').reverse().join('.') : '–');
 // Lokales Kalenderdatum (nicht UTC), passend zu isoToday() im Kern – sonst kurz nach Mitternacht „gestern“.
 const today = () => {
@@ -120,6 +121,7 @@ const views: Record<string, { label: string; render: View }> = {
   orders: { label: 'Bestellungen', render: ordersView },
   deliveries: { label: 'Liefertermine', render: deliveriesView },
   deliverynotes: { label: 'Lieferscheine', render: deliveryNotesView },
+  timesheet: { label: 'Zeiterfassung', render: timesheetView },
   invoices: { label: 'Lieferantenrechnungen', render: invoicesView },
   articles: { label: 'Artikel & Lager', render: articlesView },
   contacts: { label: 'Kontakte', render: contactsView },
@@ -260,8 +262,15 @@ async function projectDetailView(id: number | null) {
   const customer = h('select', {}, h('option', { value: '' }, '– Kunde wählen –'),
     customers.map((c) => h('option', { value: c.id, selected: p?.customer_contact_id === c.id }, `${c.name}${c.customer_number ? ' · ' + c.customer_number : ''}`)));
   const notes = h('textarea', {}, p?.notes ?? '');
-  const input = () => ({ name: name.value, customer_contact_id: Number(customer.value) || null, notes: notes.value || null });
-  const head = h('div', { class: 'card form' }, field('Projektname', name), field('Kunde', customer), field('Notizen', notes));
+  const defaultRate = (await api.call('getSettings')).default_hourly_cost;
+  const plannedHours = h('input', { type: 'number', min: '0', step: '0.5', value: p?.planned_hours ?? '', placeholder: 'z. B. 120' });
+  const plannedRate = h('input', { type: 'number', min: '0', step: '0.01', value: p?.planned_hourly_cost ?? '',
+    placeholder: defaultRate ? `Standard ${eur(Number(defaultRate))}` : 'Stundensatz intern' });
+  const input = () => ({ name: name.value, customer_contact_id: Number(customer.value) || null, notes: notes.value || null,
+    planned_hours: plannedHours.value === '' ? null : Number(plannedHours.value),
+    planned_hourly_cost: plannedRate.value === '' ? null : Number(plannedRate.value) });
+  const head = h('div', { class: 'card form' }, field('Projektname', name), field('Kunde', customer),
+    field('Geplante eigene Stunden', plannedHours), field('Kostensatz je Stunde (Plan)', plannedRate), field('Notizen', notes));
 
   if (!p) {
     return h('div', {}, h('h1', {}, 'Neues Projekt'), head,
@@ -279,7 +288,10 @@ async function projectDetailView(id: number | null) {
     tile('Kosten (Ist)', eur(f.costPlan), eur(f.costActual)),
     tile('Marge (Ist)', `${eur(f.marginPlan)} · ${pct(f.marginPlanPct)}`, eur(f.marginActual), marginClass(f.marginActual), pct(f.marginActualPct)),
     h('div', { class: 'card stat' }, h('div', { class: 'label' }, 'Bestellt, noch nicht berechnet'), h('div', { class: 'value' }, eur(f.costOpen)),
-      h('div', { class: 'muted small' }, 'offene Lieferantenkosten')));
+      h('div', { class: 'muted small' }, 'offene Lieferantenkosten')),
+    h('div', { class: 'card stat' }, h('div', { class: 'label' }, 'Eigene Stunden'),
+      h('div', { class: `value ${f.hoursPlan !== null && f.hoursActual > f.hoursPlan ? 'neg' : ''}` }, hrs(f.hoursActual)),
+      h('div', { class: 'muted small' }, `${f.hoursPlan !== null ? `Plan: ${hrs(f.hoursPlan)}` : 'ohne Plan'} · Kosten ${eur(f.laborActual)}`)));
 
   // Kundenbelege aus SevDesk
   const KIND: Record<string, string> = { AN: 'Angebot', AB: 'Auftragsbestätigung', LI: 'Lieferschein', RE: 'Rechnung', AR: 'Abschlagsrechnung', TR: 'Teilrechnung', ER: 'Schlussrechnung', SR: 'Stornorechnung', MA: 'Mahnung' };
@@ -345,6 +357,7 @@ async function projectDetailView(id: number | null) {
       h('div', { class: 'toolbar mt' }, h('button', { class: 'secondary', onclick: () => { pendingProjectId = p.id; go('order', null); } }, '+ Bestellung für dieses Projekt')),
       p.supplierInvoices.length > 0 && h('div', {}, h('h3', {}, 'Lieferantenrechnungen'),
         h('ul', {}, p.supplierInvoices.map((i: any) => h('li', {}, `${i.supplier_name} · ${i.invoice_number} vom ${deDate(i.invoice_date)}${i.order_number ? ' · zu ' + i.order_number : ''} · ${eur(i.sum_net)} netto`))))),
+    await projectHoursCard(p),
     h('div', { class: 'card' }, h('h2', { class: 'mt0' }, 'Lieferscheine an den Kunden'),
       p.deliveryNotes.length ? deliveryNotesTable(p.deliveryNotes, false) : h('p', { class: 'muted small' }, 'Noch keine Lieferscheine.'),
       h('div', { class: 'toolbar mt' }, h('button', { class: 'secondary', disabled: !p.customer_contact_id,
@@ -364,6 +377,226 @@ async function projectDetailView(id: number | null) {
         h('button', { onclick: async () => { if (await run(() => api.call('updateProject', p.id, input()), 'Gespeichert')) go('project', p.id); } }, 'Speichern'),
         h('div', { class: 'spacer' }),
         h('button', { class: 'danger', onclick: async () => { if (await run(() => api.call('deleteProject', p.id), 'Projekt gelöscht')) go('projects'); } }, 'Projekt löschen'))));
+}
+
+/** Eigene Stunden im Projekt: Plan/Ist, Aufteilung, schnelle Buchung und letzte Buchungen. */
+async function projectHoursCard(p: any) {
+  const [employees, activities, entries] = await Promise.all([
+    api.call<any[]>('listEmployees', { activeOnly: true }),
+    api.call<string[]>('timeActivities'),
+    api.call<any[]>('listTimeEntries', { project_id: p.id }),
+  ]);
+  const hs = p.hours;
+  const open = p.status === 'open';
+  const ratio = hs.hoursPlan ? hs.hoursActual / hs.hoursPlan : null;
+  // Breite per CSSOM setzen – style-Attribute verbietet die Content-Security-Policy.
+  const bar = h('div', { class: `bar ${ratio !== null && ratio > 1 ? 'over' : ratio !== null && ratio > 0.85 ? 'warn' : ''}` });
+  if (ratio !== null) bar.style.width = `${Math.min(100, ratio * 100)}%`;
+  const progress = ratio !== null && h('div', { class: 'progress', title: `${Math.round(ratio * 100)} % der geplanten Stunden` }, bar);
+  const summary = h('p', {},
+    h('strong', {}, hrs(hs.hoursActual)),
+    hs.hoursPlan !== null ? ` von ${hrs(hs.hoursPlan)} geplant (${Math.round((ratio ?? 0) * 100)} %)` : ' gebucht, keine Plan-Stunden hinterlegt',
+    ` · Kosten ${eur(hs.laborActual)}`, hs.laborPlan !== null ? ` von ${eur(hs.laborPlan)}` : '',
+    ratio !== null && ratio > 1 ? h('span', { class: 'neg' }, ` · ${hrs(hs.hoursActual - hs.hoursPlan)} über Plan`) : '');
+  const split = (hs.byActivity.length > 0) && h('div', { class: 'grid two' },
+    h('table', {}, h('thead', {}, h('tr', {}, h('th', {}, 'Tätigkeit'), h('th', { class: 'num' }, 'Stunden'), h('th', { class: 'num' }, 'Kosten'))),
+      h('tbody', {}, hs.byActivity.map((a: any) => h('tr', {}, h('td', {}, a.activity || '–'), h('td', { class: 'num' }, hrs(a.hours)), h('td', { class: 'num' }, eur(a.cost)))))),
+    h('table', {}, h('thead', {}, h('tr', {}, h('th', {}, 'Mitarbeiter'), h('th', { class: 'num' }, 'Stunden'), h('th', { class: 'num' }, 'Kosten'))),
+      h('tbody', {}, hs.byEmployee.map((e: any) => h('tr', {}, h('td', {}, e.name), h('td', { class: 'num' }, hrs(e.hours)), h('td', { class: 'num' }, eur(e.cost)))))));
+
+  const listId = `act-${p.id}`;
+  const datalist = h('datalist', { id: listId }, activities.map((a) => h('option', { value: a })));
+  const emp = h('select', {}, employees.map((e) => h('option', { value: e.id, selected: e.id === lastEmployeeId }, e.name)));
+  const date = h('input', { type: 'date', value: today() });
+  const hours = h('input', { type: 'number', min: '0', step: '0.25', placeholder: 'z. B. 7,5', class: 'w70' });
+  const activity = h('input', { list: listId, placeholder: 'Tätigkeit' });
+  const note = h('input', { placeholder: 'Notiz (optional)' });
+  const book = async () => {
+    const r = await run(() => api.call('addTimeEntry', { project_id: p.id, employee_id: Number(emp.value), work_date: date.value,
+      hours: Number(hours.value), activity: activity.value, note: note.value }), 'Stunden gebucht');
+    if (r) { lastEmployeeId = Number(emp.value); go('project', p.id); }
+  };
+  const form = !open ? h('p', { class: 'muted small' }, 'Projekt ist abgeschlossen – zum Buchen bitte wieder öffnen.')
+    : !employees.length ? h('p', { class: 'muted small' }, 'Lege zuerst Mitarbeiter mit Stundensatz unter ',
+      h('a', { href: '#', onclick: (e: Event) => (e.preventDefault(), go('settings')) }, 'Einstellungen'), ' an.')
+      : h('div', { class: 'toolbar mt inline-form' }, emp, date, hours, activity, note, datalist, h('button', { class: 'secondary', onclick: book }, 'Buchen'));
+
+  const shown = h('tbody', {});
+  const showRows = (all: boolean) => shown.replaceChildren(...(all ? entries : entries.slice(0, 10)).map((e) => h('tr', {},
+    h('td', { class: 'nowrap' }, deDate(e.work_date)), h('td', {}, e.employee_name), h('td', {}, e.activity || '–'),
+    h('td', { class: 'muted small' }, e.note ?? ''), h('td', { class: 'num' }, hrs(e.hours)), h('td', { class: 'num' }, eur(e.cost)),
+    h('td', {}, open && h('button', { class: 'danger small-btn', title: 'Buchung löschen', onclick: async () => {
+      if (await run(() => api.call('deleteTimeEntry', e.id), 'Buchung gelöscht')) go('project', p.id);
+    } }, '✕')))));
+  showRows(false);
+  return h('div', { class: 'card' }, h('h2', { class: 'mt0' }, 'Eigene Stunden'),
+    summary, progress, split, form,
+    entries.length > 0 && h('div', { class: 'mt' },
+      h('table', {}, h('thead', {}, h('tr', {}, h('th', {}, 'Datum'), h('th', {}, 'Mitarbeiter'), h('th', {}, 'Tätigkeit'), h('th', {}, 'Notiz'),
+        h('th', { class: 'num' }, 'Stunden'), h('th', { class: 'num' }, 'Kosten'), h('th', {}))), shown),
+      entries.length > 10 && h('button', { class: 'secondary small-btn mt', onclick: (ev: Event) => { showRows(true); (ev.target as HTMLElement).remove(); } },
+        `Alle ${entries.length} Buchungen anzeigen`)));
+}
+
+// ---------------------------------------------------------------------------
+// Zeiterfassung (Wochenzettel je Mitarbeiter)
+// ---------------------------------------------------------------------------
+
+let lastEmployeeId: number | null = null;
+let timesheetDate: string | null = null;
+
+const WEEKDAYS = ['Mo', 'Di', 'Mi', 'Do', 'Fr', 'Sa', 'So'];
+const shiftDate = (iso: string, days: number) => {
+  const d = new Date(`${iso}T12:00:00Z`);
+  d.setUTCDate(d.getUTCDate() + days);
+  return d.toISOString().slice(0, 10);
+};
+/** ISO-Kalenderwoche für die Überschrift. */
+const isoWeek = (iso: string) => {
+  const d = new Date(`${iso}T12:00:00Z`);
+  d.setUTCDate(d.getUTCDate() + 3 - ((d.getUTCDay() + 6) % 7));
+  const jan4 = new Date(Date.UTC(d.getUTCFullYear(), 0, 4));
+  return { week: 1 + Math.round(((d.getTime() - jan4.getTime()) / 86400000 - 3 + ((jan4.getUTCDay() + 6) % 7)) / 7), year: d.getUTCFullYear() };
+};
+
+async function timesheetView() {
+  const [employees, projects, activities] = await Promise.all([
+    api.call<any[]>('listEmployees'),
+    api.call<any[]>('listProjects', { status: 'open' }),
+    api.call<string[]>('timeActivities'),
+  ]);
+  const page = h('div', {}, h('h1', {}, 'Zeiterfassung'));
+  // Auch inaktive Mitarbeiter bleiben wählbar, damit alte Wochen und Exporte erreichbar sind; buchen nur aktive.
+  if (!employees.length) {
+    page.append(h('div', { class: 'card' }, 'Lege zuerst Mitarbeiter mit internem Stundensatz unter ',
+      h('a', { href: '#', onclick: (e: Event) => (e.preventDefault(), go('settings')) }, 'Einstellungen › Mitarbeiter'), ' an.'));
+    return page;
+  }
+  if (!employees.some((e) => e.id === lastEmployeeId)) lastEmployeeId = (employees.find((e) => e.active) ?? employees[0]).id;
+  timesheetDate ??= today();
+  const isActive = () => !!employees.find((e) => e.id === lastEmployeeId)?.active;
+  const empLabel = (e: any) => `${e.name}${e.active ? '' : ' (inaktiv)'}`;
+
+  const emp = h('select', {}, employees.map((e) => h('option', { value: e.id, selected: e.id === lastEmployeeId }, empLabel(e))));
+  const dateInput = h('input', { type: 'date', value: timesheetDate });
+  const title = h('h2', { class: 'm0' });
+  const sheetBox = h('div', {});
+  const extraRows: { project_id: number; activity: string }[] = [];
+  const listId = 'ts-activities';
+
+  const render = async (sheet?: any) => {
+    const w = sheet ?? (await run(() => api.call('weekSheet', lastEmployeeId, timesheetDate)));
+    if (!w) return;
+    const { week, year } = isoWeek(w.days[0]);
+    title.textContent = `KW ${week} ${year} · ${deDate(w.days[0])} – ${deDate(w.days[6])}`;
+    const rows = [...w.rows];
+    for (const x of extraRows) {
+      if (!rows.some((r) => r.project_id === x.project_id && r.activity === x.activity)) {
+        const p = projects.find((pp) => pp.id === x.project_id);
+        rows.push({ project_id: x.project_id, project_number: p?.number, project_name: p?.name, project_status: 'open', activity: x.activity,
+          hours: Array(7).fill(0), notes: Array(7).fill(null) });
+      }
+    }
+    // Nach dem Speichern nur Werte und Summen aktualisieren – kein Neuzeichnen, damit Fokus und Eingaben
+    // in anderen Zellen (Tab-Taste) erhalten bleiben.
+    const rowSums = new Map<string, HTMLElement>();
+    const dayTotalCells = w.days.map((_: string, i: number) => h('th', { class: `num ${i >= 5 ? 'weekend' : ''}` }, w.dayTotals[i] ? hrs(w.dayTotals[i]) : ''));
+    const totalCell = h('th', { class: 'num' }, hrs(w.total));
+    const rowKey = (r: any) => `${r.project_id}|${r.activity}`;
+    const applyTotals = (next: any) => {
+      next.dayTotals.forEach((t: number, i: number) => (dayTotalCells[i].textContent = t ? hrs(t) : ''));
+      totalCell.textContent = hrs(next.total);
+      for (const [key, el] of rowSums) {
+        const nr = next.rows.find((x: any) => rowKey(x) === key);
+        el.textContent = hrs(nr ? nr.hours.reduce((a: number, b: number) => a + b, 0) : 0);
+      }
+    };
+    const editable = isActive();
+    const cell = (r: any, i: number) => {
+      let saved = r.hours[i] || 0;
+      const inp = h('input', { type: 'number', min: '0', max: '24', step: '0.25', class: 'cell', value: saved || '',
+        disabled: r.project_status !== 'open' || !editable, title: r.notes[i] ?? '' });
+      inp.addEventListener('change', async () => {
+        const wanted = Number(inp.value || 0);
+        const next = await run(() => api.call('setWeekCell', { employee_id: lastEmployeeId, project_id: r.project_id, activity: r.activity,
+          work_date: w.days[i], hours: wanted }));
+        if (!next) { inp.value = saved ? String(saved) : ''; return; }
+        const nr = next.rows.find((x: any) => rowKey(x) === rowKey(r));
+        saved = nr ? nr.hours[i] : 0;
+        // Nur zurückschreiben, wenn der Nutzer nicht schon weitergetippt hat.
+        if (Number(inp.value || 0) === wanted) inp.value = saved ? String(saved) : '';
+        applyTotals(next);
+      });
+      return h('td', { class: `num ${i >= 5 ? 'weekend' : ''}` }, inp, r.notes[i] && h('span', { class: 'note-dot', title: r.notes[i] }, '•'));
+    };
+    const sumCell = (r: any) => {
+      const el = h('strong', {}, hrs(r.hours.reduce((a: number, b: number) => a + b, 0)));
+      rowSums.set(rowKey(r), el);
+      return h('td', { class: 'num' }, el);
+    };
+    sheetBox.replaceChildren(h('div', { class: 'scroll-x' }, h('table', { class: 'timesheet' },
+      h('thead', {}, h('tr', {}, h('th', {}, 'Projekt'), h('th', {}, 'Tätigkeit'),
+        w.days.map((d: string, i: number) => h('th', { class: `num ${i >= 5 ? 'weekend' : ''}` }, `${WEEKDAYS[i]} ${deDate(d).slice(0, 6)}`)),
+        h('th', { class: 'num' }, 'Summe'))),
+      h('tbody', {}, rows.length ? rows.map((r) => h('tr', {},
+        h('td', {}, h('a', { href: '#', onclick: (e: Event) => (e.preventDefault(), go('project', r.project_id)) }, r.project_number),
+          h('div', { class: 'muted small' }, r.project_name, r.project_status !== 'open' ? ' (abgeschlossen)' : '')),
+        h('td', {}, r.activity || '–'),
+        r.hours.map((_: number, i: number) => cell(r, i)),
+        sumCell(r)))
+        : h('tr', {}, h('td', { colspan: 10, class: 'muted' }, 'Noch keine Stunden in dieser Woche. Füge unten eine Zeile hinzu.'))),
+      h('tfoot', {}, h('tr', {}, h('th', {}, 'Summe'), h('th', {}), dayTotalCells, totalCell))))
+      , ...(editable ? [] : [h('p', { class: 'muted small mt' }, 'Mitarbeiter ist inaktiv – Stunden nur ansehen und exportieren.')]));
+    addRow.hidden = !editable;
+  };
+
+  const setDate = (d: string) => { timesheetDate = d; dateInput.value = d; render(); };
+  emp.addEventListener('change', () => { lastEmployeeId = Number(emp.value); extraRows.length = 0; render(); });
+  dateInput.addEventListener('change', () => dateInput.value && setDate(dateInput.value));
+
+  const newProject = h('select', {}, h('option', { value: '' }, '– Projekt wählen –'),
+    projects.map((p) => h('option', { value: p.id }, `${p.number} · ${p.name}`)));
+  const newActivity = h('input', { list: listId, placeholder: 'Tätigkeit (optional)' });
+  const addRow = h('div', { class: 'toolbar mt inline-form' }, newProject, newActivity, h('datalist', { id: listId }, activities.map((a) => h('option', { value: a }))),
+    h('button', { class: 'secondary', onclick: () => {
+      if (!newProject.value) return toast('Bitte ein Projekt wählen', true);
+      extraRows.push({ project_id: Number(newProject.value), activity: newActivity.value.trim() });
+      newActivity.value = '';
+      render();
+    } }, '+ Zeile'));
+
+  // Export als CSV (z. B. für Lohnabrechnung oder Kundennachweis)
+  const first = `${today().slice(0, 8)}01`;
+  const from = h('input', { type: 'date', value: first });
+  const to = h('input', { type: 'date', value: today() });
+  const who = h('select', {}, h('option', { value: '' }, 'alle Mitarbeiter'), employees.map((e) => h('option', { value: e.id }, empLabel(e))));
+  const exportCsv = async () => {
+    const list = await run(() => api.call<any[]>('listTimeEntries', { from: from.value, to: to.value, employee_id: Number(who.value) || undefined }));
+    if (!list) return;
+    if (!list.length) return toast('Keine Buchungen im Zeitraum');
+    const q = (v: unknown) => `"${String(v ?? '').replace(/"/g, '""')}"`;
+    const dec = (n: number) => String(n).replace('.', ',');
+    const lines = [['Datum', 'Mitarbeiter', 'Projekt', 'Projektname', 'Tätigkeit', 'Stunden', 'Satz', 'Kosten', 'Notiz'].join(';'),
+      ...[...list].reverse().map((e) => [deDate(e.work_date), q(e.employee_name), e.project_number, q(e.project_name), q(e.activity),
+        dec(e.hours), dec(e.hourly_cost), dec(e.cost), q(e.note)].join(';'))];
+    const blob = new Blob(['﻿' + lines.join('\r\n')], { type: 'text/csv;charset=utf-8' });
+    const a = h('a', { href: URL.createObjectURL(blob), download: `Stunden_${from.value}_${to.value}.csv` });
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 10_000);
+  };
+
+  page.append(
+    h('div', { class: 'toolbar inline-form' }, emp,
+      h('button', { class: 'secondary', onclick: () => setDate(shiftDate(timesheetDate!, -7)) }, '◀'),
+      dateInput,
+      h('button', { class: 'secondary', onclick: () => setDate(shiftDate(timesheetDate!, 7)) }, '▶'),
+      h('button', { class: 'secondary', onclick: () => setDate(today()) }, 'Diese Woche')),
+    h('div', { class: 'card' }, title, h('p', { class: 'muted small' }, 'Stunden je Projekt und Tätigkeit eintragen – gespeichert wird beim Verlassen des Feldes. 0 oder leer löscht.'),
+      sheetBox, addRow),
+    h('div', { class: 'card' }, h('h2', { class: 'mt0' }, 'Stundenliste exportieren'),
+      h('div', { class: 'toolbar inline-form' }, from, to, who, h('button', { class: 'secondary', onclick: exportCsv }, 'Als CSV (Excel) speichern'))));
+  await render();
+  return page;
 }
 
 // ---------------------------------------------------------------------------
@@ -1252,6 +1485,32 @@ async function syncView() {
 // Einstellungen
 // ---------------------------------------------------------------------------
 
+/** Mitarbeiter mit internem Stundensatz (Lohn + Nebenkosten), Grundlage für die Projektkosten. */
+async function employeesCard(s: any) {
+  const list = await api.call<any[]>('listEmployees');
+  const row = (e: any) => {
+    const name = h('input', { value: e?.name ?? '', placeholder: 'Name' });
+    const cost = h('input', { type: 'number', min: '0', step: '0.01', value: e?.hourly_cost ?? '', placeholder: '€ je Stunde', class: 'w120' });
+    const active = h('input', { type: 'checkbox', checked: e ? !!e.active : true, title: 'aktiv' });
+    return h('tr', {}, h('td', {}, name), h('td', {}, cost), h('td', {}, active),
+      h('td', { class: 'nowrap' },
+        h('button', { class: 'secondary small-btn', onclick: async () => {
+          if (await run(() => api.call('saveEmployee', { id: e?.id ?? null, name: name.value, hourly_cost: Number(cost.value), active: active.checked }), 'Mitarbeiter gespeichert')) go('settings');
+        } }, e ? 'Speichern' : 'Anlegen'),
+        e && h('button', { class: 'danger small-btn', onclick: async () => {
+          const r = await run(() => api.call('deleteEmployee', e.id));
+          if (r) { toast(r === 'deleted' ? 'Mitarbeiter gelöscht' : 'Mitarbeiter hat Buchungen und wurde deaktiviert'); go('settings'); }
+        } }, '✕')));
+  };
+  const rate = h('input', { type: 'number', min: '0', step: '0.01', value: s.default_hourly_cost ?? '', placeholder: 'z. B. 55', class: 'w120' });
+  return h('div', { class: 'card' }, h('h2', { class: 'mt0' }, 'Mitarbeiter & Stundensätze'),
+    h('p', { class: 'muted small' }, 'Der Stundensatz ist euer interner Kostensatz (Lohn inkl. Nebenkosten und Gemeinkosten-Anteil), nicht der Verkaufspreis. Jede Buchung merkt sich den Satz zum Buchungszeitpunkt.'),
+    h('table', {}, h('thead', {}, h('tr', {}, h('th', {}, 'Name'), h('th', {}, 'Kostensatz je Stunde'), h('th', {}, 'Aktiv'), h('th', {}))),
+      h('tbody', {}, list.map(row), row(null))),
+    h('div', { class: 'toolbar mt' }, h('span', {}, 'Standardsatz für Plan-Stunden:'), rate,
+      h('button', { class: 'secondary', onclick: () => run(() => api.call('saveSettings', { default_hourly_cost: rate.value }), 'Standardsatz gespeichert') }, 'Übernehmen')));
+}
+
 async function settingsView() {
   const [s, lic, nextNo, logoUrl, nextDn] = await Promise.all([
     api.call('getSettings'), api.call('licenseStatus'), api.call('nextOrderNumber'), api.call<string>('orderLogoPreview'), api.call('nextDeliveryNumber'),
@@ -1428,6 +1687,7 @@ async function settingsView() {
       }, 'Einstellungen gespeichert');
       if (ok) smtpPass.value = '';
     } }, 'Einstellungen speichern')),
+    await employeesCard(s),
     h('div', { class: 'card' }, h('h2', { class: 'mt0' }, 'Lizenz'),
       h('p', {}, lic.message),
       field('Lizenzschlüssel', licKey),

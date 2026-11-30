@@ -315,6 +315,32 @@ const MIGRATIONS: string[] = [
   CREATE INDEX idx_delivery_notes_source ON delivery_notes(source_sevdesk_order_id);
   CREATE INDEX idx_delivery_note_lines_note ON delivery_note_lines(note_id);
   `,
+  // 11: Zeiterfassung: Mitarbeiter mit internem Stundensatz, Stunden je Projekt, Plan-Stunden am Projekt.
+  `
+  CREATE TABLE employees (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL,
+    hourly_cost REAL NOT NULL DEFAULT 0,
+    active INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+  );
+  CREATE TABLE time_entries (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    project_id INTEGER NOT NULL REFERENCES projects(id),
+    employee_id INTEGER NOT NULL REFERENCES employees(id),
+    work_date TEXT NOT NULL,
+    hours REAL NOT NULL,
+    activity TEXT NOT NULL DEFAULT '',
+    note TEXT,
+    -- Stundensatz zum Zeitpunkt der Buchung, damit spätere Satzänderungen alte Projekte nicht verändern
+    hourly_cost REAL NOT NULL,
+    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+  );
+  CREATE INDEX idx_time_entries_project ON time_entries(project_id);
+  CREATE INDEX idx_time_entries_employee_date ON time_entries(employee_id, work_date);
+  ALTER TABLE projects ADD COLUMN planned_hours REAL;
+  ALTER TABLE projects ADD COLUMN planned_hourly_cost REAL;
+  `,
 ];
 
 export function openDatabase(file: string): DB {

@@ -15,7 +15,7 @@ nav a { display: block; padding: 8px 18px; color: var(--text); text-decoration: 
 nav a:hover { background: var(--bg); }
 nav a.active { border-left-color: var(--accent); background: var(--bg); font-weight: 600; }
 .sidebar-foot { margin-top: auto; padding: 14px 18px; display: flex; flex-direction: column; gap: 8px; border-top: 1px solid var(--line); }
-main { flex: 1; overflow: auto; padding: 24px 32px; }
+main { flex: 1; min-width: 0; overflow: auto; padding: 24px 32px; }
 h1 { font-size: 22px; margin: 0 0 16px; } h2 { font-size: 16px; margin: 24px 0 10px; }
 .toolbar { display: flex; gap: 8px; align-items: center; margin-bottom: 14px; flex-wrap: wrap; }
 .toolbar .spacer { flex: 1; }
@@ -85,3 +85,20 @@ input:disabled, select:disabled { background: var(--bg); color: var(--muted); cu
 .notice.warn { background: #fff8e6; border-color: #f2d99b; }
 .badge.issued { color: var(--ok); }
 .form .wide { grid-column: 1 / -1; }
+
+/* Zeiterfassung */
+input.w120 { width: 120px; }
+.grid.two { grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); align-items: start; }
+.progress { height: 8px; background: var(--line); border-radius: 4px; overflow: hidden; margin: 4px 0 12px; }
+.progress .bar { height: 100%; background: var(--ok); }
+.progress .bar.warn { background: var(--warn); }
+.progress .bar.over { background: var(--danger); }
+.inline-form { flex-wrap: wrap; }
+.inline-form select, .inline-form input[type=date] { width: auto; }
+.inline-form input[type=number] { width: 90px; }
+.inline-form input:not([type]) { width: auto; flex: 1 1 160px; }
+table.timesheet input.cell { width: 64px; text-align: right; padding: 4px 6px; }
+table.timesheet td.weekend { background: var(--bg); }
+table.timesheet tfoot th { border-top: 2px solid var(--line); }
+.note-dot { color: var(--accent); margin-left: 2px; cursor: help; }
+.scroll-x { overflow-x: auto; }
