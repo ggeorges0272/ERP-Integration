@@ -49,6 +49,21 @@ export interface SevdeskCommunicationWay {
   main?: string | number | boolean | null;
 }
 
+/** Verkaufsbeleg (Rechnung oder Angebot/Auftrag) – nur die für die Nachkalkulation nötigen Felder. */
+export interface SevdeskSalesDocument {
+  id: string;
+  invoiceNumber?: string;
+  invoiceDate?: string;
+  invoiceType?: string;
+  orderNumber?: string;
+  orderDate?: string;
+  orderType?: string;
+  header?: string;
+  status?: string | number;
+  sumNet?: string | number;
+  sumGross?: string | number;
+}
+
 export interface SevdeskCategory {
   id: string;
   name: string;
@@ -244,6 +259,16 @@ export class SevdeskClient {
 
   listCategories(objectType: string): Promise<SevdeskCategory[]> {
     return this.listAll<SevdeskCategory>('/Category', { objectType });
+  }
+
+  /** Rechnungen an einen Kontakt (Kunde). */
+  listInvoicesOf(contactId: string): Promise<SevdeskSalesDocument[]> {
+    return this.listAll<SevdeskSalesDocument>('/Invoice', { 'contact[id]': contactId, 'contact[objectName]': 'Contact' });
+  }
+
+  /** Angebote, Auftragsbestätigungen und Lieferscheine an einen Kontakt. */
+  listOrdersOf(contactId: string): Promise<SevdeskSalesDocument[]> {
+    return this.listAll<SevdeskSalesDocument>('/Order', { 'contact[id]': contactId, 'contact[objectName]': 'Contact' });
   }
 
   /** Legt einen Kontakt beliebiger Kategorie an: Organisation (name) oder Person (surename/familyname). */

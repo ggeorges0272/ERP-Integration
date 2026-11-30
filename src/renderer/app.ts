@@ -47,7 +47,7 @@ const today = () => new Date().toISOString().slice(0, 10);
 
 const STATUS: Record<string, string> = {
   draft: 'Entwurf', ordered: 'Bestellt', partially_received: 'Teilweise geliefert', received: 'Geliefert',
-  cancelled: 'Storniert', pending: 'Wartet', unclear: 'Unklar – bitte prüfen', transferred: 'In SevDesk', failed: 'Fehler', done: 'Erledigt',
+  cancelled: 'Storniert', open: 'Offen', pending: 'Wartet', unclear: 'Unklar – bitte prüfen', transferred: 'In SevDesk', failed: 'Fehler', done: 'Erledigt',
 };
 const badge = (s: string) => h('span', { class: `badge ${s}` }, STATUS[s] ?? s);
 const deletedHint = (x: { deleted_in_sevdesk?: number }) => (x.deleted_in_sevdesk ? ' (in SevDesk gelöscht)' : '');
@@ -90,6 +90,7 @@ function readForm(root: HTMLElement): Record<string, string> {
 type View = (params?: any) => Promise<HTMLElement>;
 const views: Record<string, { label: string; render: View }> = {
   dashboard: { label: 'Übersicht', render: dashboardView },
+  projects: { label: 'Projekte', render: projectsView },
   orders: { label: 'Bestellungen', render: ordersView },
   invoices: { label: 'Lieferantenrechnungen', render: invoicesView },
   articles: { label: 'Artikel & Lager', render: articlesView },
@@ -103,7 +104,8 @@ async function go(view: string, params?: any) {
   current = view;
   document.querySelectorAll('nav a').forEach((a) => a.classList.toggle('active', (a as HTMLElement).dataset.view === view));
   const main = document.getElementById('main')!;
-  const content = await run(() => (view === 'order' ? orderDetailView(params) : views[view].render(params)));
+  const content = await run(() =>
+    view === 'order' ? orderDetailView(params) : view === 'project' ? projectDetailView(params) : views[view].render(params));
   if (content) main.replaceChildren(content);
 }
 
@@ -166,17 +168,176 @@ async function dashboardView() {
 }
 
 // ---------------------------------------------------------------------------
+// Projekte (Kundenaufträge mit Nachkalkulation)
+// ---------------------------------------------------------------------------
+
+/** Vor dem Öffnen einer neuen Bestellung gewähltes Projekt („Bestellung für dieses Projekt“). */
+let pendingProjectId: number | null = null;
+// Zuletzt aus SevDesk geladene Kundenbelege – überlebt das Neuzeichnen der Projektseite.
+let loadedProjectDocs: { projectId: number; docs: any[] } | null = null;
+
+function projectSelect(projects: any[], selected: number | null) {
+  return h('select', { name: 'project_id' }, h('option', { value: '' }, '– kein Projekt –'),
+    projects.filter((p) => p.status === 'open' || p.id === selected)
+      .map((p) => h('option', { value: p.id, selected: p.id === selected }, `${p.number} · ${p.name}`)));
+}
+
+const pct = (v: number | null) => (v === null || v === undefined ? '–' : `${v.toLocaleString('de-DE', { maximumFractionDigits: 1 })} %`);
+const marginClass = (v: number) => (v < 0 ? 'neg' : 'pos');
+
+function projectsTable(list: any[]) {
+  if (!list.length) return h('p', { class: 'muted' }, 'Noch keine Projekte. Lege ein Projekt je Kundenauftrag an und ordne Bestellungen zu.');
+  return h('table', {},
+    h('thead', {}, h('tr', {}, h('th', {}, 'Nummer'), h('th', {}, 'Projekt'), h('th', {}, 'Kunde'), h('th', {}, 'Status'),
+      h('th', { class: 'num' }, 'Umsatz Plan'), h('th', { class: 'num' }, 'Marge Plan'),
+      h('th', { class: 'num' }, 'Umsatz Ist'), h('th', { class: 'num' }, 'Marge Ist'))),
+    h('tbody', {}, list.map((p) => {
+      const f = p.figures;
+      return h('tr', { class: 'clickable', onclick: () => go('project', p.id) },
+        h('td', { class: 'nowrap' }, p.number), h('td', {}, p.name), h('td', {}, p.customer_name ?? '–'), h('td', {}, badge(p.status)),
+        h('td', { class: 'num' }, eur(f.revenuePlan)),
+        h('td', { class: `num ${marginClass(f.marginPlan)}` }, eur(f.marginPlan), h('div', { class: 'small' }, pct(f.marginPlanPct))),
+        h('td', { class: 'num' }, eur(f.revenueActual)),
+        h('td', { class: `num ${marginClass(f.marginActual)}` }, eur(f.marginActual), h('div', { class: 'small' }, pct(f.marginActualPct))));
+    })));
+}
+
+async function projectsView() {
+  const list = await api.call<any[]>('listProjects');
+  const filter = h('select', { class: 'w220' }, h('option', { value: '' }, 'Alle'), h('option', { value: 'open' }, 'Offen'), h('option', { value: 'done' }, 'Abgeschlossen'));
+  const box = h('div', {}, projectsTable(list));
+  filter.addEventListener('change', async () => box.replaceChildren(projectsTable(await api.call<any[]>('listProjects', filter.value ? { status: filter.value } : {}))));
+  return h('div', {},
+    h('h1', {}, 'Projekte'),
+    h('p', { class: 'muted small' }, 'Ein Projekt ist ein Kundenauftrag. Umsatz kommt aus SevDesk (Angebot bzw. Auftragsbestätigung als Plan, Rechnungen als Ist), Kosten aus deinen Bestellungen, Lieferantenrechnungen und weiteren Kosten.'),
+    h('div', { class: 'toolbar' }, h('button', { onclick: () => go('project', null) }, '+ Neues Projekt'), h('div', { class: 'spacer' }), filter),
+    box);
+}
+
+async function projectDetailView(id: number | null) {
+  const contacts = await api.call<any[]>('listContacts');
+  // Kunden: Firmen und Privatpersonen; Ansprechpartner einer Firma (Person mit übergeordnetem Kontakt) nicht.
+  const p = id ? await api.call('getProject', id) : null;
+  // Der bereits zugeordnete Kunde bleibt wählbar, auch wenn er in SevDesk gelöscht oder umkategorisiert wurde.
+  const customers = contacts.filter((c) => c.id === p?.customer_contact_id
+    || (!c.deleted_in_sevdesk && !(c.is_person && c.parent_sevdesk_id) && c.category_id !== '2'));
+  const name = h('input', { value: p?.name ?? '', placeholder: 'z. B. Schweißvorrichtungen Ecksäule' });
+  const customer = h('select', {}, h('option', { value: '' }, '– Kunde wählen –'),
+    customers.map((c) => h('option', { value: c.id, selected: p?.customer_contact_id === c.id }, `${c.name}${c.customer_number ? ' · ' + c.customer_number : ''}`)));
+  const notes = h('textarea', {}, p?.notes ?? '');
+  const input = () => ({ name: name.value, customer_contact_id: Number(customer.value) || null, notes: notes.value || null });
+  const head = h('div', { class: 'card form' }, field('Projektname', name), field('Kunde', customer), field('Notizen', notes));
+
+  if (!p) {
+    return h('div', {}, h('h1', {}, 'Neues Projekt'), head,
+      h('div', { class: 'toolbar' },
+        h('button', { onclick: async () => { const r = await run(() => api.call('createProject', input()), 'Projekt angelegt'); if (r) go('project', r.id); } }, 'Anlegen'),
+        h('button', { class: 'secondary', onclick: () => go('projects') }, 'Zurück')));
+  }
+
+  const f = p.figures;
+  const tile = (label: string, plan: string, actual: string, cls = '', sub = '') =>
+    h('div', { class: 'card stat' }, h('div', { class: 'label' }, label + (sub ? ` · ${sub}` : '')),
+      h('div', { class: `value ${cls}` }, actual), h('div', { class: 'muted small' }, `Plan: ${plan}`));
+  const tiles = h('div', { class: 'grid' },
+    tile('Umsatz (Ist)', eur(f.revenuePlan), eur(f.revenueActual)),
+    tile('Kosten (Ist)', eur(f.costPlan), eur(f.costActual)),
+    tile('Marge (Ist)', `${eur(f.marginPlan)} · ${pct(f.marginPlanPct)}`, eur(f.marginActual), marginClass(f.marginActual), pct(f.marginActualPct)),
+    h('div', { class: 'card stat' }, h('div', { class: 'label' }, 'Bestellt, noch nicht berechnet'), h('div', { class: 'value' }, eur(f.costOpen)),
+      h('div', { class: 'muted small' }, 'offene Lieferantenkosten')));
+
+  // Kundenbelege aus SevDesk
+  const KIND: Record<string, string> = { AN: 'Angebot', AB: 'Auftragsbestätigung', LI: 'Lieferschein', RE: 'Rechnung', AR: 'Abschlagsrechnung', TR: 'Teilrechnung', ER: 'Schlussrechnung', SR: 'Stornorechnung', MA: 'Mahnung' };
+  const DSTATUS: Record<string, string> = { '100': 'Entwurf', '200': 'Offen/versendet', '300': 'Abgelehnt', '500': 'Angenommen', '750': 'Teilweise', '1000': 'Erledigt' };
+  const docRow = (d: any) => {
+    const counts = h('input', { type: 'checkbox', checked: !!d.counts, title: 'In die Kalkulation einrechnen' });
+    counts.addEventListener('change', async () => { if (await run(() => api.call('setProjectDocumentCounts', d.id, counts.checked))) go('project', p.id); });
+    return h('tr', {}, h('td', { class: 'w70' }, counts), h('td', {}, KIND[d.kind] ?? d.kind ?? ''), h('td', {}, d.number ?? '–'), h('td', {}, deDate(d.doc_date)),
+      h('td', { class: 'muted small' }, d.deleted_in_sevdesk ? 'in SevDesk gelöscht' : DSTATUS[d.status] ?? d.status ?? ''),
+      h('td', { class: 'num' }, eur(d.sum_net)),
+      h('td', {}, h('button', { class: 'danger small-btn', title: 'Verknüpfung lösen', onclick: async () => { if (await run(() => api.call('unlinkProjectDocument', d.id))) go('project', p.id); } }, '✕')));
+  };
+  const pickBox = h('div', {});
+  // Laden aktualisiert auch die verknüpften Belege – danach die ganze Seite neu zeichnen, damit Tabelle und Kennzahlen stimmen.
+  const loadDocs = async () => {
+    const docs = await run(() => api.call<any[]>('projectDocuments', p.id), 'Belege aus SevDesk geladen');
+    if (!docs) return;
+    loadedProjectDocs = { projectId: p.id, docs };
+    go('project', p.id);
+  };
+  const showDocs = (docs: any[]) => {
+    const free = docs.filter((d) => !d.linked);
+    pickBox.replaceChildren(free.length
+      ? h('table', {}, h('thead', {}, h('tr', {}, h('th', {}, 'Art'), h('th', {}, 'Nummer'), h('th', {}, 'Datum'), h('th', { class: 'num' }, 'Netto'), h('th', {}))),
+        h('tbody', {}, free.map((d) => h('tr', {}, h('td', {}, KIND[d.kind] ?? d.kind ?? ''), h('td', {}, d.number ?? '–'), h('td', {}, deDate(d.doc_date)),
+          h('td', { class: 'num' }, eur(d.sum_net)),
+          h('td', {}, d.otherProject ? h('span', { class: 'muted small' }, `in ${d.otherProject}`)
+            : h('button', { class: 'secondary small-btn', onclick: async () => { if (await run(() => api.call('linkProjectDocument', p.id, d))) go('project', p.id); } }, 'Zuordnen'))))))
+      : h('p', { class: 'muted small' }, 'Keine weiteren Belege dieses Kunden in SevDesk.'));
+  };
+  const cached = loadedProjectDocs?.projectId === p.id ? loadedProjectDocs : null;
+  loadedProjectDocs = cached;
+  if (cached) {
+    const linkedKeys = new Set(p.documents.map((d: any) => `${d.sevdesk_type}:${d.sevdesk_id}`));
+    showDocs(cached.docs.map((d) => ({ ...d, linked: linkedKeys.has(`${d.sevdesk_type}:${d.sevdesk_id}`) })));
+  }
+
+  // Weitere Kosten
+  const costDate = h('input', { type: 'date', value: today() });
+  const costDesc = h('input', { placeholder: 'z. B. Montage, Reisekosten, eigene Stunden' });
+  const costAmount = h('input', { type: 'number', step: '0.01', placeholder: 'Netto' });
+  const costPlanned = h('select', {}, h('option', { value: '0' }, 'angefallen'), h('option', { value: '1' }, 'nur geplant'));
+
+  return h('div', {},
+    h('div', { class: 'toolbar' }, h('h1', { class: 'm0' }, `${p.number} · ${p.name}`), badge(p.status), h('div', { class: 'spacer' }),
+      h('button', { class: 'secondary', onclick: async () => {
+        if (await run(() => api.call('setProjectStatus', p.id, p.status === 'open' ? 'done' : 'open'))) go('project', p.id);
+      } }, p.status === 'open' ? 'Abschließen' : 'Wieder öffnen'),
+      h('button', { class: 'secondary', onclick: () => go('projects') }, 'Zurück')),
+    tiles,
+    h('div', { class: 'card' }, h('h2', { class: 'mt0' }, 'Kundenbelege aus SevDesk'),
+      h('p', { class: 'muted small' }, 'Plan-Umsatz = Auftragsbestätigung (sonst Angebot), Ist-Umsatz = Rechnungen. Mit dem Haken legst du fest, was zählt – z. B. Abschlagsrechnungen abwählen, wenn die Schlussrechnung den Gesamtbetrag enthält.'),
+      p.documents.length ? h('table', {}, h('thead', {}, h('tr', {}, h('th', {}, 'Zählt'), h('th', {}, 'Art'), h('th', {}, 'Nummer'), h('th', {}, 'Datum'), h('th', {}, 'Status'), h('th', { class: 'num' }, 'Netto'), h('th', {}))),
+        h('tbody', {}, p.documents.map(docRow))) : h('p', { class: 'muted small' }, 'Noch keine Belege zugeordnet.'),
+      h('div', { class: 'toolbar mt' }, h('button', { class: 'secondary', onclick: loadDocs, disabled: !p.customer_sevdesk_id },
+        'Belege des Kunden aus SevDesk laden'), !p.customer_sevdesk_id && h('span', { class: 'muted small' }, 'Erst einen Kunden aus SevDesk wählen.')),
+      pickBox),
+    h('div', { class: 'card' }, h('h2', { class: 'mt0' }, 'Bestellungen'),
+      p.orders.length ? h('table', {}, h('thead', {}, h('tr', {}, h('th', {}, 'Nummer'), h('th', {}, 'Lieferant'), h('th', {}, 'Status'), h('th', {}, 'Bestellt am'), h('th', { class: 'num' }, 'Netto'), h('th', { class: 'num' }, 'Berechnet'))),
+        h('tbody', {}, p.orders.map((o: any) => h('tr', { class: 'clickable', onclick: () => go('order', o.id) }, h('td', {}, o.number), h('td', {}, o.supplier_name), h('td', {}, badge(o.status)),
+          h('td', {}, deDate(o.order_date)), h('td', { class: 'num' }, eur(o.total_net)), h('td', { class: 'num' }, eur(o.invoiced_net))))))
+        : h('p', { class: 'muted small' }, 'Noch keine Bestellungen zugeordnet.'),
+      h('div', { class: 'toolbar mt' }, h('button', { class: 'secondary', onclick: () => { pendingProjectId = p.id; go('order', null); } }, '+ Bestellung für dieses Projekt')),
+      p.supplierInvoices.length > 0 && h('div', {}, h('h3', {}, 'Lieferantenrechnungen'),
+        h('ul', {}, p.supplierInvoices.map((i: any) => h('li', {}, `${i.supplier_name} · ${i.invoice_number} vom ${deDate(i.invoice_date)}${i.order_number ? ' · zu ' + i.order_number : ''} · ${eur(i.sum_net)} netto`))))),
+    h('div', { class: 'card' }, h('h2', { class: 'mt0' }, 'Weitere Kosten'),
+      p.costs.length > 0 && h('table', {}, h('tbody', {}, p.costs.map((c: any) => h('tr', {}, h('td', {}, deDate(c.cost_date)), h('td', {}, c.description),
+        h('td', { class: 'muted small' }, c.planned ? 'nur geplant' : ''), h('td', { class: 'num' }, eur(c.amount_net)),
+        h('td', {}, h('button', { class: 'danger small-btn', onclick: async () => { if (await run(() => api.call('deleteProjectCost', c.id))) go('project', p.id); } }, '✕')))))),
+      h('div', { class: 'form mt' }, field('Datum', costDate), field('Beschreibung', costDesc), field('Betrag netto', costAmount), field('Art', costPlanned)),
+      h('div', { class: 'toolbar mt' }, h('button', { class: 'secondary', onclick: async () => {
+        const r = await run(() => api.call('addProjectCost', p.id, { cost_date: costDate.value, description: costDesc.value, amount_net: Number(costAmount.value), planned: costPlanned.value === '1' }), 'Kosten erfasst');
+        if (r) go('project', p.id);
+      } }, 'Kosten hinzufügen'))),
+    h('div', { class: 'card' }, h('h2', { class: 'mt0' }, 'Projektdaten'), head,
+      h('div', { class: 'toolbar mt' },
+        h('button', { onclick: async () => { if (await run(() => api.call('updateProject', p.id, input()), 'Gespeichert')) go('project', p.id); } }, 'Speichern'),
+        h('div', { class: 'spacer' }),
+        h('button', { class: 'danger', onclick: async () => { if (await run(() => api.call('deleteProject', p.id), 'Projekt gelöscht')) go('projects'); } }, 'Projekt löschen'))));
+}
+
+// ---------------------------------------------------------------------------
 // Bestellungen
 // ---------------------------------------------------------------------------
 
 function ordersTable(orders: any[]) {
   if (!orders.length) return h('p', { class: 'muted' }, 'Keine Bestellungen.');
   return h('table', {},
-    h('thead', {}, h('tr', {}, h('th', {}, 'Nummer'), h('th', {}, 'Lieferant'), h('th', {}, 'Status'), h('th', {}, 'Bestellt am'),
+    h('thead', {}, h('tr', {}, h('th', {}, 'Nummer'), h('th', {}, 'Lieferant'), h('th', {}, 'Projekt'), h('th', {}, 'Status'), h('th', {}, 'Bestellt am'),
       h('th', {}, 'Liefertermin'), h('th', { class: 'num' }, 'Netto'))),
     h('tbody', {}, orders.map((o) =>
       h('tr', { class: 'clickable', onclick: () => go('order', o.id) },
-        h('td', {}, o.number), h('td', {}, o.supplier_name), h('td', {}, badge(o.status)), h('td', {}, deDate(o.order_date)),
+        h('td', {}, o.number), h('td', {}, o.supplier_name), h('td', { class: 'muted small' }, o.project_number ?? ''), h('td', {}, badge(o.status)), h('td', {}, deDate(o.order_date)),
         h('td', {}, deDate(o.expected_date)), h('td', { class: 'num' }, eur(o.total_net))))));
 }
 
@@ -214,19 +375,23 @@ function quoteLink(file: string | null) {
 }
 
 async function orderDetailView(id: number | null) {
-  const [suppliers, articles] = await Promise.all([api.call<any[]>('listSuppliers'), api.call<any[]>('listArticles')]);
+  const [suppliers, articles, projects] = await Promise.all([
+    api.call<any[]>('listSuppliers'), api.call<any[]>('listArticles'), api.call<any[]>('listProjects'),
+  ]);
   // In SevDesk Gelöschtes nur zeigen, wenn es schon in dieser Bestellung steht.
   const order = id ? await api.call('getOrder', id) : null;
-  if (!order || order.status === 'draft') return orderEditor(order, suppliers, articles);
-  return orderReadonly(order);
+  if (!order || order.status === 'draft') return orderEditor(order, suppliers, articles, projects);
+  return orderReadonly(order, projects);
 }
 
-function orderEditor(order: any | null, suppliers: any[], articles: any[]) {
+function orderEditor(order: any | null, suppliers: any[], articles: any[], projects: any[]) {
   if (!order && !suppliers.some((s) => !s.deleted_in_sevdesk)) {
     return h('div', {}, h('h1', {}, 'Neue Bestellung'),
       h('p', {}, 'Es gibt noch keine Lieferanten. Synchronisiere mit SevDesk oder lege einen Lieferanten an.'),
       h('button', { onclick: () => go('contacts', { category: '2' }) }, 'Lieferant anlegen'));
   }
+  const project = projectSelect(projects, order?.project_id ?? pendingProjectId);
+  pendingProjectId = null;
   const supplier = h('select', { name: 'supplier_id' }, suppliers.filter((s) => !s.deleted_in_sevdesk || order?.supplier_id === s.id)
     .map((s) => h('option', { value: s.id, selected: order?.supplier_id === s.id }, s.name + deletedHint(s))));
   const txt = (name: string, placeholder = '') => h('input', { name, value: order?.[name] ?? '', placeholder });
@@ -322,6 +487,7 @@ function orderEditor(order: any | null, suppliers: any[], articles: any[]) {
 
   const collect = () => ({
     supplier_id: Number(supplier.value),
+    project_id: Number(project.value) || null,
     expected_date: expected.value || null,
     notes: notes.value || null,
     quote_file: quoteFile,
@@ -350,7 +516,7 @@ function orderEditor(order: any | null, suppliers: any[], articles: any[]) {
       h('div', { class: 'form mt' }, field('Angebots-Nr.', header.quote_number), field('Angebot vom', header.quote_date))),
     h('div', { class: 'card' }, h('h2', { class: 'mt0' }, 'Lieferant'),
       h('div', { class: 'form' }, field('Lieferant', supplier), field('z. Hd. (Ansprechpartner)', contactPerson), personsList,
-        field('Unsere Kunden-Nr. beim Lieferanten', header.our_customer_number))),
+        field('Unsere Kunden-Nr. beim Lieferanten', header.our_customer_number), field('Projekt', project))),
     h('div', { class: 'card' }, h('h2', { class: 'mt0' }, 'Lieferung und Konditionen'),
       h('div', { class: 'form' }, field('Gewünschter Liefertermin (Text)', header.delivery_time), field('oder als Datum', expected),
         field('Lieferanschrift', header.delivery_address), field('Versandart', header.shipping_method),
@@ -382,7 +548,9 @@ function orderEditor(order: any | null, suppliers: any[], articles: any[]) {
       h('button', { class: 'secondary', onclick: () => go('orders') }, 'Zurück')));
 }
 
-function orderReadonly(o: any) {
+function orderReadonly(o: any, projects: any[]) {
+  const projectSel = projectSelect(projects, o.project_id);
+  projectSel.addEventListener('change', () => void run(() => api.call('setOrderProject', o.id, Number(projectSel.value) || null), 'Projekt zugeordnet'));
   const open = o.status === 'ordered' || o.status === 'partially_received';
   const receiptInputs = new Map<number, HTMLInputElement>();
   const lines = h('table', {},
@@ -440,6 +608,7 @@ function orderReadonly(o: any) {
       h('button', { class: 'secondary', onclick: () => go('orders') }, 'Zurück')),
     h('div', { class: 'card grid' },
       h('div', {}, h('div', { class: 'muted small' }, 'Lieferant'), o.supplier.name, o.contact_person ? h('div', { class: 'small' }, `z. Hd. ${o.contact_person}`) : null),
+      h('div', {}, h('div', { class: 'muted small' }, 'Projekt'), projectSel),
       h('div', {}, h('div', { class: 'muted small' }, 'Bestellt am'), deDate(o.order_date)),
       h('div', {}, h('div', { class: 'muted small' }, 'Liefertermin'), o.delivery_time || deDate(o.expected_date)),
       h('div', {}, h('div', { class: 'muted small' }, 'Summe'), `${eur(o.totals.net)} netto · ${eur(o.totals.gross)} brutto`),
@@ -463,7 +632,9 @@ function orderReadonly(o: any) {
 // ---------------------------------------------------------------------------
 
 async function invoicesView() {
-  const [list, allSuppliers] = await Promise.all([api.call<any[]>('listInvoices'), api.call<any[]>('listSuppliers')]);
+  const [list, allSuppliers, projects] = await Promise.all([
+    api.call<any[]>('listInvoices'), api.call<any[]>('listSuppliers'), api.call<any[]>('listProjects'),
+  ]);
   const suppliers = allSuppliers.filter((s) => !s.deleted_in_sevdesk);
   const form = h('div', { class: 'card form' },
     field('Lieferant', h('select', { name: 'supplier_id' }, suppliers.map((s) => h('option', { value: s.id }, s.name)))),
@@ -471,19 +642,26 @@ async function invoicesView() {
     field('Rechnungsdatum', h('input', { name: 'invoice_date', type: 'date', value: today() })),
     field('Fällig am', h('input', { name: 'due_date', type: 'date' })),
     field('Netto-Betrag', h('input', { name: 'net', type: 'number', step: '0.01' })),
-    field('USt. %', h('input', { name: 'tax', type: 'number', value: 19 })));
+    field('USt. %', h('input', { name: 'tax', type: 'number', value: 19 })),
+    field('Projekt', projectSelect(projects, null)));
   return h('div', {},
     h('h1', {}, 'Lieferantenrechnungen'),
     h('p', { class: 'muted' }, 'Rechnungen zu Bestellungen erfasst du direkt in der Bestellung. Hier kannst du Rechnungen ohne Bestellung erfassen.'),
     suppliers.length ? h('div', {}, form, h('div', { class: 'toolbar' }, h('button', { onclick: async () => {
       const f = readForm(form);
       const r = await run(() => api.call('recordInvoice', { supplier_id: Number(f.supplier_id), invoice_number: f.invoice_number,
-        invoice_date: f.invoice_date, due_date: f.due_date || null, positions: [{ net: Number(f.net), taxRate: Number(f.tax) }] }), 'Rechnung erfasst');
+        invoice_date: f.invoice_date, due_date: f.due_date || null, positions: [{ net: Number(f.net), taxRate: Number(f.tax) }],
+        project_id: Number(f.project_id) || null }), 'Rechnung erfasst');
       if (r) go('invoices');
     } }, 'Rechnung erfassen'))) : null,
     list.length ? h('table', {},
-      h('thead', {}, h('tr', {}, h('th', {}, 'Rechnung'), h('th', {}, 'Lieferant'), h('th', {}, 'Bestellung'), h('th', {}, 'Datum'), h('th', { class: 'num' }, 'Brutto'), h('th', {}, 'Status'))),
+      h('thead', {}, h('tr', {}, h('th', {}, 'Rechnung'), h('th', {}, 'Lieferant'), h('th', {}, 'Bestellung'), h('th', {}, 'Projekt'), h('th', {}, 'Datum'), h('th', { class: 'num' }, 'Brutto'), h('th', {}, 'Status'))),
       h('tbody', {}, list.map((i) => h('tr', {}, h('td', {}, i.invoice_number), h('td', {}, i.supplier_name), h('td', {}, i.order_number ?? '–'),
+        h('td', {}, i.order_id ? (i.project_number ?? '–') : (() => {
+          const sel = projectSelect(projects, i.project_id);
+          sel.addEventListener('change', () => void run(() => api.call('setInvoiceProject', i.id, Number(sel.value) || null), 'Projekt zugeordnet'));
+          return sel;
+        })()),
         h('td', {}, deDate(i.invoice_date)), h('td', { class: 'num' }, eur(i.sum_gross)),
         h('td', {}, badge(i.status), i.error ? h('div', { class: 'error small' }, i.error) : null,
           i.status === 'unclear' && h('div', { class: 'toolbar mt' },

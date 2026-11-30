@@ -34,6 +34,7 @@ export interface PurchaseOrder {
   shipping_method: string | null;
   delivery_terms: string | null;
   payment_terms: string | null;
+  project_id: number | null;
 }
 
 export interface PurchaseOrderLine {
@@ -79,7 +80,15 @@ export const ORDER_HEADER_FIELDS = [
 ] as const;
 export type OrderHeaderField = (typeof ORDER_HEADER_FIELDS)[number];
 
-export type OrderInput = { supplier_id: number; lines: OrderLineInput[] } & Partial<Record<OrderHeaderField, string | null>>;
+export type OrderInput = { supplier_id: number; lines: OrderLineInput[]; project_id?: number | null } & Partial<
+  Record<OrderHeaderField, string | null>
+>;
+
+function projectIdOf(db: DB, input: OrderInput): number | null {
+  const id = input.project_id ? Number(input.project_id) : null;
+  if (id && !db.prepare('SELECT 1 FROM projects WHERE id = ?').get(id)) throw new Error('Projekt nicht gefunden');
+  return id;
+}
 
 function headerValues(input: OrderInput): (string | null)[] {
   return ORDER_HEADER_FIELDS.map((f) => {
@@ -107,6 +116,7 @@ export interface OrderDetail extends PurchaseOrder {
 
 export interface OrderListItem extends PurchaseOrder {
   supplier_name: string;
+  project_number: string | null;
   total_net: number;
 }
 
@@ -125,6 +135,8 @@ export interface SupplierInvoice {
   sevdesk_voucher_id: string | null;
   status: 'pending' | 'transferred' | 'failed' | 'unclear';
   error: string | null;
+  /** Nur bei Rechnungen ohne Bestellung gesetzt. */
+  project_id: number | null;
 }
 
 // ---------------------------------------------------------------------------
@@ -218,13 +230,14 @@ function insertLines(db: DB, orderId: number, lines: Required<OrderLineInput>[])
 export function createOrder(db: DB, input: OrderInput): OrderDetail {
   getSupplier(db, input.supplier_id);
   const lines = validateLines(db, input.lines);
+  const projectId = projectIdOf(db, input);
   return db.transaction(() => {
     const info = db
       .prepare(
-        `INSERT INTO purchase_orders (number, supplier_id, ${ORDER_HEADER_FIELDS.join(', ')})
-         VALUES (?, ?, ${ORDER_HEADER_FIELDS.map(() => '?').join(', ')})`,
+        `INSERT INTO purchase_orders (number, supplier_id, project_id, ${ORDER_HEADER_FIELDS.join(', ')})
+         VALUES (?, ?, ?, ${ORDER_HEADER_FIELDS.map(() => '?').join(', ')})`,
       )
-      .run(`${DRAFT_PREFIX}tmp-${Date.now()}-${Math.random()}`, input.supplier_id, ...headerValues(input));
+      .run(`${DRAFT_PREFIX}tmp-${Date.now()}-${Math.random()}`, input.supplier_id, projectId, ...headerValues(input));
     const id = Number(info.lastInsertRowid);
     const number = `${DRAFT_PREFIX}${id}`;
     db.prepare('UPDATE purchase_orders SET number = ? WHERE id = ?').run(number, id);
@@ -239,11 +252,12 @@ export function updateOrder(db: DB, id: number, input: OrderInput): OrderDetail 
   if (order.status !== 'draft') throw new Error('Nur Entwürfe können bearbeitet werden');
   getSupplier(db, input.supplier_id);
   const lines = validateLines(db, input.lines);
+  const projectId = projectIdOf(db, input);
   return db.transaction(() => {
     db.prepare(
-      `UPDATE purchase_orders SET supplier_id = ?, ${ORDER_HEADER_FIELDS.map((f) => `${f} = ?`).join(', ')},
+      `UPDATE purchase_orders SET supplier_id = ?, project_id = ?, ${ORDER_HEADER_FIELDS.map((f) => `${f} = ?`).join(', ')},
          updated_at = datetime('now') WHERE id = ?`,
-    ).run(input.supplier_id, ...headerValues(input), id);
+    ).run(input.supplier_id, projectId, ...headerValues(input), id);
     db.prepare('DELETE FROM purchase_order_lines WHERE order_id = ?').run(id);
     insertLines(db, id, lines);
     return getOrder(db, id);
@@ -355,7 +369,7 @@ export function listOrders(db: DB, filter: { status?: OrderStatus } = {}): Order
   const params = filter.status ? [filter.status] : [];
   return db
     .prepare(
-      `SELECT o.*, s.name AS supplier_name,
+      `SELECT o.*, s.name AS supplier_name, (SELECT number FROM projects WHERE id = o.project_id) AS project_number,
          COALESCE((SELECT SUM(quantity * unit_price_net) FROM purchase_order_lines WHERE order_id = o.id), 0) AS total_net
        FROM purchase_orders o JOIN suppliers s ON s.id = o.supplier_id
        ${where} ORDER BY o.id DESC`,
@@ -499,6 +513,8 @@ export interface InvoiceInput {
   /** Ohne Angabe werden die Beträge aus der Bestellung übernommen. */
   positions?: { taxRate: number; net: number }[];
   file_path?: string | null;
+  /** Nur für Rechnungen ohne Bestellung; sonst gilt das Projekt der Bestellung. */
+  project_id?: number | null;
 }
 
 /** Erfasst eine Lieferantenrechnung und reiht die Übertragung als Beleg nach SevDesk ein. */
@@ -519,6 +535,8 @@ export function recordSupplierInvoice(db: DB, input: InvoiceInput): SupplierInvo
     if (!positions?.length) positions = order.totals.byTaxRate.map((g) => ({ taxRate: g.taxRate, net: g.net }));
   }
   if (!supplierId) throw new Error('Lieferant fehlt');
+  const projectId = !input.order_id && input.project_id ? Number(input.project_id) : null;
+  if (projectId && !db.prepare('SELECT 1 FROM projects WHERE id = ?').get(projectId)) throw new Error('Projekt nicht gefunden');
   getSupplier(db, supplierId);
   if (!positions?.length) throw new Error('Rechnungsbeträge fehlen');
   for (const p of positions) {
@@ -543,11 +561,11 @@ export function recordSupplierInvoice(db: DB, input: InvoiceInput): SupplierInvo
       db
         .prepare(
           `INSERT INTO supplier_invoices
-           (order_id, supplier_id, invoice_number, invoice_date, due_date, sum_net, sum_tax, sum_gross, tax_breakdown, file_path)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+           (order_id, supplier_id, invoice_number, invoice_date, due_date, sum_net, sum_tax, sum_gross, tax_breakdown, file_path, project_id)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(input.order_id ?? null, supplierId, number, input.invoice_date, input.due_date ?? null, sumNet, sumTax,
-          round(sumNet + sumTax, 2), JSON.stringify(breakdown), input.file_path ?? null).lastInsertRowid,
+          round(sumNet + sumTax, 2), JSON.stringify(breakdown), input.file_path ?? null, projectId).lastInsertRowid,
     );
     enqueue(db, 'supplier_invoice', { invoiceId: id });
     logEvent(db, 'invoice.recorded', `Lieferantenrechnung ${number} erfasst`, { id });
@@ -564,7 +582,8 @@ export function getInvoice(db: DB, id: number): SupplierInvoice {
 export function listInvoices(db: DB) {
   return db
     .prepare(
-      `SELECT i.*, s.name AS supplier_name, o.number AS order_number
+      `SELECT i.*, s.name AS supplier_name, o.number AS order_number,
+         (SELECT number FROM projects WHERE id = COALESCE(i.project_id, o.project_id)) AS project_number
        FROM supplier_invoices i JOIN suppliers s ON s.id = i.supplier_id
        LEFT JOIN purchase_orders o ON o.id = i.order_id ORDER BY i.id DESC`,
     )
