@@ -3,6 +3,7 @@ import * as md from './masterdata';
 import * as po from './purchasing';
 import * as pj from './projects';
 import * as sc from './schedule';
+import * as mail from './mail';
 import { outboxSummary, retryFailed } from './outbox';
 import {
   companyKeysFromSevdesk,
@@ -53,6 +54,15 @@ export const EDITABLE_SETTINGS = [
   'order_default_payment_terms',
   'voucher_account_id',
   'voucher_tax_rule_id',
+  'mail_mode',
+  'mail_from',
+  'mail_bcc_self',
+  'order_mail_subject',
+  'order_mail_body',
+  'smtp_host',
+  'smtp_port',
+  'smtp_security',
+  'smtp_user',
   'sync_interval_minutes',
   'sevdesk_base_url',
 ] as const;
@@ -85,11 +95,14 @@ export class ErpService {
     readonly db: DB,
     private readonly tokens: TokenStore,
     private readonly fetchFn?: FetchLike,
+    private readonly options: { smtpPassword?: TokenStore; mailer?: mail.Mailer } = {},
   ) {}
 
   // --- Einstellungen & Lizenz -------------------------------------------------
   getSettings(): Record<EditableSetting, string> & {
     hasToken: boolean;
+    hasSmtpPassword: boolean;
+    orderMailDefaults: { subject: string; body: string };
     companyFromSevdesk: string;
     sevclientFields: Record<string, string>;
     companyLockedKeys: string[];
@@ -107,6 +120,8 @@ export class ErpService {
     return {
       ...out,
       hasToken: Boolean(this.tokens.get()),
+      hasSmtpPassword: Boolean(this.options.smtpPassword?.get()),
+      orderMailDefaults: { subject: mail.DEFAULT_ORDER_MAIL_SUBJECT, body: mail.DEFAULT_ORDER_MAIL_BODY },
       companyFromSevdesk: getSetting(this.db, 'company_from_sevdesk') || '',
       sevclientFields,
       companyLockedKeys: companyKeysFromSevdesk(this.db),
@@ -237,6 +252,51 @@ export class ErpService {
   recordConfirmation = (id: number, input: sc.ConfirmationInput) => sc.recordConfirmation(this.db, id, input);
   deliverySchedule = () => sc.deliverySchedule(this.db);
 
+  // --- Bestellung per E-Mail -------------------------------------------------------
+  private mailMode(): mail.MailMode {
+    return getSetting(this.db, 'mail_mode') === 'smtp' ? 'smtp' : 'draft';
+  }
+
+  /** Vorschlag für Empfänger, Betreff und Text; mode sagt, ob direkt gesendet oder ein Entwurf geöffnet wird. */
+  orderMail = (id: number) => ({ ...mail.buildOrderMail(this.db, id), mode: this.mailMode() });
+
+  private async orderMessage(id: number, input: Pick<mail.OrderMail, 'to' | 'cc' | 'subject' | 'body'>) {
+    const draft = mail.buildOrderMail(this.db, id); // prüft Status
+    return mail.composeMessage(this.db, input, await this.orderPdf(id), draft.attachmentName);
+  }
+
+  /** Sendet die Bestellung per SMTP und vermerkt den Versand. */
+  async sendOrderMail(id: number, input: Pick<mail.OrderMail, 'to' | 'cc' | 'subject' | 'body'>) {
+    this.requireWrite();
+    const message = await this.orderMessage(id, input);
+    const config = mail.smtpConfig(this.db, this.options.smtpPassword?.get());
+    await (this.options.mailer ?? mail.nodemailerMailer)(config, message);
+    mail.markOrderMailed(this.db, id, 'smtp', message.to);
+    return this.getOrder(id);
+  }
+
+  /** Erzeugt die Bestell-Mail als .eml-Entwurf (der Hauptprozess speichert und öffnet sie). */
+  async orderMailEml(id: number, input: Pick<mail.OrderMail, 'to' | 'cc' | 'subject' | 'body'>) {
+    const message = await this.orderMessage(id, input);
+    mail.markOrderMailed(this.db, id, 'draft', message.to);
+    return { eml: mail.buildEml(message), fileName: mail.orderPdfName(po.getOrder(this.db, id).number).replace(/\.pdf$/, '.eml') };
+  }
+
+  setSmtpPassword(password: string): void {
+    if (!this.options.smtpPassword) throw new Error('Passwortspeicher nicht verfügbar');
+    this.options.smtpPassword.set(password);
+  }
+
+  /** Testmail an die eigene Absenderadresse. */
+  async sendTestMail() {
+    const from = mail.senderAddress(this.db);
+    const config = mail.smtpConfig(this.db, this.options.smtpPassword?.get());
+    await (this.options.mailer ?? mail.nodemailerMailer)(config, {
+      from, to: [from], cc: [], bcc: [], subject: 'Testmail aus dem ERP', text: 'Der E-Mail-Versand ist eingerichtet.', attachments: [],
+    });
+    return true;
+  }
+
   /** Ansprechpartner (Personen) eines Lieferanten aus SevDesk, für „z. Hd.“. */
   supplierContactPersons(supplierId: number): string[] {
     const s = md.getSupplier(this.db, supplierId);
@@ -267,7 +327,7 @@ export class ErpService {
       expected_date: null, notes: null, created_at: new Date().toISOString(), quote_number: 'A-12345',
       quote_date: new Date().toISOString().slice(0, 10), quote_file: null, contact_person: 'Herr Max Muster',
       our_customer_number: '10001', delivery_time: 'KW 10', delivery_address: null, shipping_method: 'Spedition',
-      delivery_terms: null, payment_terms: '30 Tage netto', project_id: null,
+      delivery_terms: null, payment_terms: '30 Tage netto', project_id: null, mailed_at: null, mailed_to: null, mail_method: null,
       confirmation_number: null, confirmation_date: null, confirmation_file: null, confirmed_date: null,
       supplier: { id: 0, sevdesk_id: null, name: 'Beispiel Lieferant GmbH', customer_number: null, email: null, street: 'Musterweg 1',
         zip: '12345', city: 'Musterstadt', country: 'Deutschland', deleted_in_sevdesk: 0 },
@@ -399,6 +459,6 @@ export const IPC_METHODS = [
   'setInvoiceProject', 'addProjectCost', 'deleteProjectCost', 'projectDocuments', 'linkProjectDocument', 'unlinkProjectDocument',
   'setProjectDocumentCounts',
   'listOrders', 'getOrder', 'orderDefaults', 'nextOrderNumber', 'setNextOrderNumber', 'orderLogoPreview', 'supplierContactPersons', 'createOrder', 'updateOrder', 'deleteDraft', 'placeOrder', 'cancelOrder',
-  'recordConfirmation', 'deliverySchedule', 'receiveGoods', 'listInvoices', 'recordInvoice', 'resolveUnclearInvoice',
+  'recordConfirmation', 'deliverySchedule', 'orderMail', 'sendOrderMail', 'setSmtpPassword', 'sendTestMail', 'receiveGoods', 'listInvoices', 'recordInvoice', 'resolveUnclearInvoice',
   'syncNow', 'syncStatus', 'outbox', 'retryFailed', 'recentEvents',
 ] as const satisfies readonly (keyof ErpService)[];

@@ -41,6 +41,10 @@ export interface PurchaseOrder {
   confirmation_file: string | null;
   /** Vom Lieferanten bestätigter Liefertermin; hat Vorrang vor dem Wunschtermin (expected_date). */
   confirmed_date: string | null;
+  /** Letzter Versand per E-Mail (UTC, SQLite-Format) – mail_method 'smtp' = gesendet, 'draft' = als Entwurf erstellt. */
+  mailed_at: string | null;
+  mailed_to: string | null;
+  mail_method: 'smtp' | 'draft' | null;
 }
 
 export interface OrderDateChange {

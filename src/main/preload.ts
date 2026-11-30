@@ -7,6 +7,7 @@ contextBridge.exposeInMainWorld('erp', {
   pickQuoteFile: () => ipcRenderer.invoke('erp:pickQuoteFile'),
   attachQuote: (orderId: number) => ipcRenderer.invoke('erp:attachQuote', orderId),
   pickConfirmationFile: () => ipcRenderer.invoke('erp:pickConfirmationFile'),
+  openOrderMailDraft: (orderId: number, input: unknown) => ipcRenderer.invoke('erp:openOrderMailDraft', orderId, input),
   openDataFile: (file: string) => ipcRenderer.invoke('erp:openDataFile', file),
   pickOrderLogo: () => ipcRenderer.invoke('erp:pickOrderLogo'),
   clearOrderLogo: () => ipcRenderer.invoke('erp:clearOrderLogo'),

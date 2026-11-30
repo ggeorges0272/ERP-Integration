@@ -5,11 +5,11 @@ import { basename, join, resolve, sep } from 'node:path';
 import { getSetting, openDatabase, setSetting, DB } from '../core/db';
 import { ErpService, IPC_METHODS, TokenStore } from '../core/service';
 
-/** Speichert den API-Token mit der Verschlüsselung des Betriebssystems (Keychain/DPAPI/libsecret). */
-function createTokenStore(db: DB): TokenStore {
+/** Speichert Geheimnisse (API-Token, SMTP-Passwort) mit der Verschlüsselung des Betriebssystems (Keychain/DPAPI/libsecret). */
+function createTokenStore(db: DB, key = 'sevdesk_token'): TokenStore {
   return {
     get() {
-      const enc = getSetting(db, 'sevdesk_token_enc');
+      const enc = getSetting(db, `${key}_enc`);
       if (enc) {
         try {
           return safeStorage.decryptString(Buffer.from(enc, 'base64'));
@@ -17,14 +17,14 @@ function createTokenStore(db: DB): TokenStore {
           return undefined;
         }
       }
-      return getSetting(db, 'sevdesk_token_plain') || undefined;
+      return getSetting(db, `${key}_plain`) || undefined;
     },
     set(token: string) {
       if (safeStorage.isEncryptionAvailable()) {
-        setSetting(db, 'sevdesk_token_enc', safeStorage.encryptString(token).toString('base64'));
-        setSetting(db, 'sevdesk_token_plain', '');
+        setSetting(db, `${key}_enc`, safeStorage.encryptString(token).toString('base64'));
+        setSetting(db, `${key}_plain`, '');
       } else {
-        setSetting(db, 'sevdesk_token_plain', token);
+        setSetting(db, `${key}_plain`, token);
       }
     },
   };
@@ -80,7 +80,7 @@ app.whenReady().then(() => {
   const dataDir = app.getPath('userData');
   mkdirSync(join(dataDir, 'belege'), { recursive: true });
   const db = openDatabase(join(dataDir, 'erp.sqlite'));
-  service = new ErpService(db, createTokenStore(db));
+  service = new ErpService(db, createTokenStore(db), undefined, { smtpPassword: createTokenStore(db, 'smtp_password') });
 
   ipcMain.handle('erp:call', async (_e, method: string, args: unknown[]) => {
     if (!(IPC_METHODS as readonly string[]).includes(method)) throw new Error(`Unbekannte Funktion ${method}`);
@@ -131,6 +131,17 @@ app.whenReady().then(() => {
   const QUOTE_EXT = ['pdf', 'png', 'jpg', 'jpeg', 'docx', 'doc', 'xlsx', 'msg', 'eml'];
 
   ipcMain.handle('erp:pickQuoteFile', (e) => pickAndCopy(e, 'Angebot des Lieferanten wählen', 'angebote', QUOTE_EXT));
+
+  // Bestell-Mail als Entwurf: .eml im Datenordner ablegen und im Standard-Mailprogramm öffnen.
+  ipcMain.handle('erp:openOrderMailDraft', async (_e, orderId: number, input: { to: string; cc: string; subject: string; body: string }) => {
+    const { eml, fileName } = await service.orderMailEml(orderId, input);
+    mkdirSync(join(dataDir, 'mails'), { recursive: true });
+    const file = join(dataDir, 'mails', `${Date.now()}_${fileName}`);
+    writeFileSync(file, eml);
+    const err = await shell.openPath(file);
+    if (err) throw new Error(`Mailprogramm konnte nicht geöffnet werden: ${err}. Die Datei liegt unter ${file}`);
+    return file;
+  });
 
   ipcMain.handle('erp:pickConfirmationFile', (e) =>
     pickAndCopy(e, 'Auftragsbestätigung des Lieferanten wählen', 'auftragsbestaetigungen', QUOTE_EXT));

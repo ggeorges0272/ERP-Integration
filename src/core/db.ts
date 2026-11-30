@@ -275,6 +275,12 @@ const MIGRATIONS: string[] = [
   );
   CREATE INDEX idx_order_date_changes ON order_date_changes(order_id);
   `,
+  // 9: Versand der Bestellung per E-Mail (gesendet per SMTP oder als Entwurf im Mailprogramm).
+  `
+  ALTER TABLE purchase_orders ADD COLUMN mailed_at TEXT;
+  ALTER TABLE purchase_orders ADD COLUMN mailed_to TEXT;
+  ALTER TABLE purchase_orders ADD COLUMN mail_method TEXT;
+  `,
 ];
 
 export function openDatabase(file: string): DB {

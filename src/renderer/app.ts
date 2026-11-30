@@ -8,6 +8,7 @@ interface ErpBridge {
   pickQuoteFile(): Promise<string | null>;
   attachQuote(orderId: number): Promise<any>;
   pickConfirmationFile(): Promise<string | null>;
+  openOrderMailDraft(orderId: number, input: { to: string; cc: string; subject: string; body: string }): Promise<string>;
   openDataFile(file: string): Promise<boolean>;
   pickOrderLogo(): Promise<string | null>;
   clearOrderLogo(): Promise<boolean>;
@@ -572,6 +573,39 @@ function orderEditor(order: any | null, suppliers: any[], articles: any[], proje
       h('button', { class: 'secondary', onclick: () => go('orders') }, 'Zurück')));
 }
 
+/** Bestellung per E-Mail an den Lieferanten: Empfänger, Betreff und Text prüfen, dann senden bzw. Entwurf öffnen. */
+function mailBox(o: any) {
+  if (o.status === 'draft' || o.status === 'cancelled') return null;
+  const status = o.mailed_at
+    ? h('p', { class: 'small' }, o.mail_method === 'smtp' ? '✓ Gesendet ' : 'Mail-Entwurf erstellt ',
+      `am ${new Date(o.mailed_at.replace(' ', 'T') + 'Z').toLocaleString('de-DE', { dateStyle: 'short', timeStyle: 'short' })} an ${o.mailed_to}`)
+    : h('p', { class: 'muted small' }, 'Noch nicht per E-Mail verschickt.');
+  const box = h('div', { class: 'hidden ab-form' });
+  const open = async () => {
+    const m = await run(() => api.call('orderMail', o.id));
+    if (!m) return;
+    const to = h('input', { value: m.to, placeholder: 'empfaenger@lieferant.de' });
+    const cc = h('input', { value: m.cc, placeholder: 'optional, mehrere mit ; trennen' });
+    const subject = h('input', { value: m.subject });
+    const body = h('textarea', { rows: 10 }, m.body);
+    const input = () => ({ to: to.value, cc: cc.value, subject: subject.value, body: body.value });
+    box.replaceChildren(
+      h('div', { class: 'form' }, field('An', to), field('Cc', cc), field('Betreff', subject)),
+      field('Text', body),
+      h('p', { class: 'muted small' }, `Anhang: ${m.attachmentName}`),
+      h('div', { class: 'toolbar' }, h('div', { class: 'spacer' }),
+        h('button', { class: 'secondary', onclick: () => box.classList.add('hidden') }, 'Abbrechen'),
+        m.mode === 'smtp'
+          ? h('button', { onclick: async () => { if (await run(() => api.call('sendOrderMail', o.id, input()), 'Bestellung gesendet')) go('order', o.id); } }, 'Jetzt senden')
+          : h('button', { onclick: async () => { if (await run(() => api.openOrderMailDraft(o.id, input()), 'Entwurf im Mailprogramm geöffnet')) go('order', o.id); } }, 'Im Mailprogramm öffnen')));
+    box.classList.remove('hidden');
+  };
+  return h('div', { class: 'card' },
+    h('div', { class: 'toolbar' }, h('h2', { class: 'm0' }, 'Bestellung per E-Mail'), h('div', { class: 'spacer' }),
+      h('button', { class: o.mailed_at ? 'secondary' : '', onclick: open }, o.mailed_at ? 'Erneut senden' : 'Per E-Mail senden')),
+    status, box);
+}
+
 /** Auftragsbestätigung des Lieferanten: AB-Nummer, Datum, bestätigter Termin, Datei und Terminverschiebungen. */
 function confirmationBox(o: any) {
   if (o.status === 'draft' || o.status === 'cancelled') return null;
@@ -683,6 +717,7 @@ function orderReadonly(o: any, projects: any[]) {
           o.quote_file ? 'Angebot ersetzen' : 'Angebot hochladen')),
       [['Lieferanschrift', o.delivery_address], ['Versandart', o.shipping_method], ['Lieferbedingungen', o.delivery_terms], ['Zahlungsbedingungen', o.payment_terms]]
         .filter(([, v]) => v).map(([k, v]) => h('div', {}, h('div', { class: 'muted small' }, k), v))),
+    mailBox(o),
     confirmationBox(o),
     lines,
     receiptBox,
@@ -1047,6 +1082,32 @@ async function settingsView() {
     field('Standard-Lieferbedingungen', inp('order_default_delivery_terms', { placeholder: 'z. B. DAP - Incoterms 2020' })),
     field('Standard-Zahlungsbedingungen', inp('order_default_payment_terms', { placeholder: 'z. B. 30 Tage netto' })));
   const licKey = h('textarea', { placeholder: 'Lizenzschlüssel einfügen' });
+  const md = s.orderMailDefaults ?? {};
+  const smtpPass = h('input', { type: 'password', placeholder: s.hasSmtpPassword ? '•••••••• (hinterlegt)' : 'Passwort des Postfachs' });
+  const smtpBox = h('div', { class: 'form' },
+    field('SMTP-Server', inp('smtp_host', { placeholder: 'z. B. smtp.office365.com' })),
+    field('Port', inp('smtp_port', { type: 'number', placeholder: '587' })),
+    field('Verschlüsselung', h('select', { name: 'smtp_security' },
+      h('option', { value: 'starttls', selected: s.smtp_security !== 'ssl' }, 'STARTTLS (Port 587)'),
+      h('option', { value: 'ssl', selected: s.smtp_security === 'ssl' }, 'SSL/TLS (Port 465)'))),
+    field('Benutzername', inp('smtp_user', { placeholder: 'leer = Absenderadresse' })),
+    field('Passwort', smtpPass));
+  const modeSel = h('select', { name: 'mail_mode' },
+    h('option', { value: 'draft', selected: s.mail_mode !== 'smtp' }, 'Entwurf im eigenen Mailprogramm öffnen (Outlook o. ä.)'),
+    h('option', { value: 'smtp', selected: s.mail_mode === 'smtp' }, 'Direkt aus der App senden (SMTP)'));
+  const smtpCard = h('div', { class: s.mail_mode === 'smtp' ? '' : 'hidden' }, smtpBox,
+    h('p', { class: 'muted small' }, 'Bei Microsoft 365 muss „SMTP AUTH“ für das Postfach freigeschaltet sein; sonst den Entwurfsmodus nutzen.'));
+  modeSel.addEventListener('change', () => smtpCard.classList.toggle('hidden', modeSel.value !== 'smtp'));
+  const mailForm = h('div', {},
+    h('div', { class: 'form' },
+      field('Versand', modeSel),
+      field('Absender', inp('mail_from', { placeholder: s.company_email || 'bestellung@firma.de' })),
+      field('Kopie an mich (Bcc)', h('select', { name: 'mail_bcc_self' },
+        h('option', { value: '0', selected: s.mail_bcc_self !== '1' }, 'nein'), h('option', { value: '1', selected: s.mail_bcc_self === '1' }, 'ja'))),
+      field('Betreff', inp('order_mail_subject', { placeholder: md.subject })),
+      field('Text', h('textarea', { name: 'order_mail_body', rows: 9, placeholder: md.body }, s.order_mail_body ?? ''))),
+    h('p', { class: 'muted small' }, 'Platzhalter: {bestellnummer}, {anrede}, {ansprechpartner}, {angebot}, {angebot_satz}, {lieferant}, {liefertermin}, {besteller}, {firma}. Die Bestellung hängt immer als PDF an.'),
+    smtpCard);
 
   return h('div', {},
     h('h1', {}, 'Einstellungen'),
@@ -1083,9 +1144,26 @@ async function settingsView() {
           if (await run(async () => (await api.call('saveSettings', readForm(tpl)), true))) await run(() => api.previewOrderPdf(null));
         } }, 'Speichern & Vorschau')),
       h('div', { class: 'mt' }, tpl)),
-    h('div', { class: 'toolbar' }, h('button', { onclick: () => {
+    h('div', { class: 'card' }, h('h2', { class: 'mt0' }, 'Bestellung per E-Mail'),
+      h('p', { class: 'muted small' }, 'Im Entwurfsmodus erstellt die App eine fertige Mail mit PDF-Anhang und öffnet sie in deinem Mailprogramm – du prüfst und sendest dort. Im SMTP-Modus sendet die App direkt.'),
+      mailForm,
+      h('div', { class: 'toolbar mt' }, h('div', { class: 'spacer' }),
+        h('button', { class: 'secondary', onclick: async () => {
+          const ok = await run(async () => {
+            await api.call('saveSettings', readForm(mailForm));
+            if (smtpPass.value) await api.call('setSmtpPassword', smtpPass.value);
+            return api.call('sendTestMail');
+          }, 'Testmail gesendet – bitte Posteingang prüfen');
+          if (ok) smtpPass.value = '';
+        } }, 'Speichern & Testmail senden'))),
+    h('div', { class: 'toolbar' }, h('button', { onclick: async () => {
       const companyValues = Object.fromEntries(Object.entries(readForm(company)).filter(([k]) => !locked.has(k)));
-      return run(() => api.call('saveSettings', { ...companyValues, ...readForm(tech), ...readForm(tpl) }), 'Einstellungen gespeichert');
+      const ok = await run(async () => {
+        await api.call('saveSettings', { ...companyValues, ...readForm(tech), ...readForm(tpl), ...readForm(mailForm) });
+        if (smtpPass.value) await api.call('setSmtpPassword', smtpPass.value);
+        return true;
+      }, 'Einstellungen gespeichert');
+      if (ok) smtpPass.value = '';
     } }, 'Einstellungen speichern')),
     h('div', { class: 'card' }, h('h2', { class: 'mt0' }, 'Lizenz'),
       h('p', {}, lic.message),
