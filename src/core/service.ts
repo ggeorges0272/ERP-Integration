@@ -538,6 +538,15 @@ export class ErpService {
     return n;
   };
 
+  /** Fehler aus der Oberfläche ins Protokoll schreiben. */
+  logRendererError = (info: { message?: string; stack?: string; source?: string }) => {
+    getLogger().error('renderer', String(info?.message ?? 'Fehler').slice(0, 1000), {
+      stack: info?.stack?.slice(0, 4000),
+      source: info?.source?.slice(0, 500),
+    });
+    return true;
+  };
+
   // --- Datensicherung ----------------------------------------------------------
   appInfo(): AppInfo {
     if (!this.options.app) throw new Error('Programminfo nicht verfügbar');
@@ -581,5 +590,5 @@ export const IPC_METHODS = [
   'cancelDeliveryNote', 'deliveryDefaults', 'nextDeliveryNumber', 'setNextDeliveryNumber', 'deliverySourcePositions',
   'recordConfirmation', 'deliverySchedule', 'orderMail', 'sendOrderMail', 'setSmtpPassword', 'sendTestMail', 'receiveGoods', 'listInvoices', 'recordInvoice', 'resolveUnclearInvoice',
   'syncNow', 'syncStatus', 'outbox', 'retryFailed', 'releaseOutboxHold', 'recentEvents',
-  'appInfo', 'backups', 'createBackup', 'resetBackupDir',
+  'appInfo', 'backups', 'createBackup', 'resetBackupDir', 'logRendererError',
 ] as const satisfies readonly (keyof ErpService)[];

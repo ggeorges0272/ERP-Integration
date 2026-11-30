@@ -119,9 +119,11 @@ describe('Wiederherstellung', () => {
     const db = openDatabase(file);
     const art = createArticle(db, { name: 'Schraube', is_stock_item: true });
     adjustStock(db, art.id, 5, 'Inventur');
+    // auch fehlgeschlagene Aufträge der Sicherung gehören zur Sperre (sonst holte „erneut versuchen“ sie zurück)
+    db.prepare(`UPDATE sync_outbox SET status = 'failed' WHERE type = 'stock_delta'`).run();
     const b = createBackup(db, join(dir, 'sicherungen'), 'manuell');
     db.close();
-    expect(finishRestore(stageRestore(b.file, file), file)).toEqual({ pending: 2 }); // Artikel anlegen + Bestand
+    expect(finishRestore(stageRestore(b.file, file), file)).toEqual({ pending: 2 }); // Artikel anlegen (offen) + Bestand (fehlgeschlagen)
     const restored = openDatabase(file);
     expect(outboxHeldSince(restored)).toBeTruthy();
     // angehalten: kein Aufruf bei SevDesk
@@ -131,7 +133,7 @@ describe('Wiederherstellung', () => {
     expect(calls).toEqual([]);
     // während der Sperre neu erfasst: bleibt beim Verwerfen erhalten
     const later = enqueue(restored, 'create_contact', { contactId: 1 });
-    const restoredIds = (restored.prepare(`SELECT id FROM sync_outbox WHERE id != ? AND status = 'pending'`).all(later) as { id: number }[]).map((x) => x.id);
+    const restoredIds = (restored.prepare(`SELECT id FROM sync_outbox WHERE id != ? AND status IN ('pending', 'failed')`).all(later) as { id: number }[]).map((x) => x.id);
     expect(releaseOutboxHold(restored, true)).toBe(restoredIds.length);
     expect(outboxHeldSince(restored)).toBeUndefined();
     const delta = restored.prepare(`SELECT status, last_error FROM sync_outbox WHERE type = 'stock_delta'`).get();

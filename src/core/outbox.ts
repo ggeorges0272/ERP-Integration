@@ -78,7 +78,7 @@ export const OUTBOX_HOLD_KEY = 'outbox_hold_since';
 const HOLD_MAX_ID_KEY = 'outbox_hold_max_id';
 
 export function holdOutbox(db: DB, now = new Date()): void {
-  const { m } = db.prepare(`SELECT COALESCE(MAX(id), 0) AS m FROM sync_outbox WHERE status = 'pending'`).get() as { m: number };
+  const { m } = db.prepare(`SELECT COALESCE(MAX(id), 0) AS m FROM sync_outbox WHERE status IN ('pending', 'failed')`).get() as { m: number };
   setSetting(db, OUTBOX_HOLD_KEY, sqlTime(now));
   setSetting(db, HOLD_MAX_ID_KEY, String(m));
 }
@@ -87,11 +87,11 @@ export function outboxHeldSince(db: DB): string | undefined {
   return getSetting(db, OUTBOX_HOLD_KEY) || undefined;
 }
 
-/** Offene Aufträge, die aus der eingespielten Sicherung stammen. */
+/** Offene oder fehlgeschlagene Aufträge, die aus der eingespielten Sicherung stammen. */
 export function heldEntries(db: DB): OutboxEntry[] {
   if (!outboxHeldSince(db)) return [];
   const maxId = Number(getSetting(db, HOLD_MAX_ID_KEY) || 0);
-  return db.prepare(`SELECT * FROM sync_outbox WHERE status = 'pending' AND id <= ? ORDER BY id`).all(maxId) as OutboxEntry[];
+  return db.prepare(`SELECT * FROM sync_outbox WHERE status IN ('pending', 'failed') AND id <= ? ORDER BY id`).all(maxId) as OutboxEntry[];
 }
 
 /**

@@ -115,7 +115,7 @@ export function stageRestore(source: string, dbFile: string): string {
 
 /**
  * Zweiter Schritt (Datenbank ist bereits geschlossen): gestagte Kopie einsetzen und die
- * Übertragung zu SevDesk anhalten, falls die Sicherung noch offene Aufträge enthält –
+ * Übertragung zu SevDesk anhalten, falls die Sicherung noch offene oder fehlgeschlagene Aufträge enthält –
  * die könnten seit der Sicherung schon übertragen worden sein.
  */
 export function finishRestore(staged: string, dbFile: string, now = new Date()): { pending: number } {
@@ -125,7 +125,7 @@ export function finishRestore(staged: string, dbFile: string, now = new Date()):
   try {
     const hasOutbox = db.prepare(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'sync_outbox'`).get();
     const pending = hasOutbox
-      ? (db.prepare(`SELECT COUNT(*) AS n FROM sync_outbox WHERE status = 'pending'`).get() as { n: number }).n
+      ? (db.prepare(`SELECT COUNT(*) AS n FROM sync_outbox WHERE status IN ('pending', 'failed')`).get() as { n: number }).n
       : 0;
     if (pending > 0) holdOutbox(db, now);
     return { pending };

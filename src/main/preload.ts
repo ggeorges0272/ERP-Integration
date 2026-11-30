@@ -20,5 +20,4 @@ contextBridge.exposeInMainWorld('erp', {
   restoreBackup: (name: string | null) => ipcRenderer.invoke('erp:restoreBackup', name),
   saveDiagnostics: () => ipcRenderer.invoke('erp:saveDiagnostics'),
   openLogDir: () => ipcRenderer.invoke('erp:openLogDir'),
-  logError: (info: { message: string; stack?: string; source?: string }) => ipcRenderer.invoke('erp:logRendererError', info),
 });

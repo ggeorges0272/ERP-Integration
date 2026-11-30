@@ -21,16 +21,15 @@ interface ErpBridge {
   restoreBackup(name: string | null): Promise<boolean>;
   saveDiagnostics(): Promise<string | null>;
   openLogDir(): Promise<string>;
-  logError(info: { message: string; stack?: string; source?: string }): Promise<boolean>;
 }
 // Nicht "erp" nennen: contextBridge legt window.erp als globale Bindung an.
 const api = (window as unknown as { erp: ErpBridge }).erp;
 
 // Unerwartete Fehler der Oberfläche ins Log des Hauptprozesses schreiben (für Diagnosebericht und Support).
-window.addEventListener('error', (e) => void api.logError({ message: e.message, stack: e.error?.stack, source: `${e.filename}:${e.lineno}` }).catch(() => {}));
+window.addEventListener('error', (e) => void api.call('logRendererError', { message: e.message, stack: e.error?.stack, source: `${e.filename}:${e.lineno}` }).catch(() => {}));
 window.addEventListener('unhandledrejection', (e) => {
   const r = e.reason as Error | undefined;
-  void api.logError({ message: r?.message ?? String(e.reason), stack: r?.stack, source: 'promise' }).catch(() => {});
+  void api.call('logRendererError', { message: r?.message ?? String(e.reason), stack: r?.stack, source: 'promise' }).catch(() => {});
 });
 
 // ---------------------------------------------------------------------------
@@ -1483,7 +1482,7 @@ async function syncView() {
     status.heldSince && h('div', { class: 'notice warn' },
       h('strong', {}, 'Übertragung zu SevDesk angehalten. '),
       `Seit ${new Date(status.heldSince.replace(' ', 'T') + 'Z').toLocaleString('de-DE')} ist eine Sicherung eingespielt. `,
-      `${status.heldEntries} offene Vorgänge stammen aus der Sicherung und wurden eventuell schon übertragen – vor allem Bestandsänderungen würden sonst doppelt gebucht. `,
+      `${status.heldEntries} offene oder fehlgeschlagene Vorgänge stammen aus der Sicherung und wurden eventuell schon übertragen – vor allem Bestandsänderungen würden sonst doppelt gebucht. `,
       'Bitte in SevDesk prüfen und dann entscheiden. „Verwerfen“ betrifft nur diese Vorgänge, später erfasste bleiben erhalten; Belege kannst du danach einzeln unter Rechnungen klären.',
       h('div', { class: 'toolbar mt' },
         h('button', { onclick: async () => { if ((await run(() => api.call('releaseOutboxHold', false), 'Übertragung freigegeben')) !== undefined) go('sync'); } }, 'Offene Vorgänge senden'),

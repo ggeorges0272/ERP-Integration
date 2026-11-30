@@ -142,11 +142,6 @@ app.whenReady().then(() => {
     }
   });
 
-  ipcMain.handle('erp:logRendererError', (_e, info: { message: string; stack?: string; source?: string }) => {
-    log.error('renderer', String(info?.message ?? 'Fehler').slice(0, 1000), { stack: info?.stack?.slice(0, 4000), source: info?.source });
-    return true;
-  });
-
   // --- Datensicherung, Diagnose ---------------------------------------------------------
   // Liste, „Jetzt sichern“ und Programminfo laufen über IPC_METHODS (ErpService). Hier nur, was
   // native Dialoge, den Dateimanager oder einen Neustart braucht.
