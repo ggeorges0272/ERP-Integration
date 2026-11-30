@@ -44,7 +44,11 @@ function h<K extends keyof HTMLElementTagNameMap>(
 const eur = (n: number) => (n ?? 0).toLocaleString('de-DE', { style: 'currency', currency: 'EUR' });
 const num = (n: number) => (n ?? 0).toLocaleString('de-DE', { maximumFractionDigits: 3 });
 const deDate = (iso?: string | null) => (iso ? iso.slice(0, 10).split('-').reverse().join('.') : '–');
-const today = () => new Date().toISOString().slice(0, 10);
+// Lokales Kalenderdatum (nicht UTC), passend zu isoToday() im Kern – sonst kurz nach Mitternacht „gestern“.
+const today = () => {
+  const d = new Date();
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+};
 
 const STATUS: Record<string, string> = {
   draft: 'Entwurf', ordered: 'Bestellt', partially_received: 'Teilweise geliefert', received: 'Geliefert',
