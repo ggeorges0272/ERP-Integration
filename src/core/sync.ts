@@ -1,6 +1,6 @@
 import { DB, getSetting, logEvent, setSetting } from './db';
 import { Article, getArticle, getSupplier } from './masterdata';
-import { dueEntries, enqueue, markDone, markFailedAttempt, OutboxEntry } from './outbox';
+import { dueEntries, enqueue, markDone, markFailedAttempt, OutboxEntry, outboxHeldSince } from './outbox';
 import { getInvoice } from './purchasing';
 import {
   contactDisplayName,
@@ -115,6 +115,8 @@ export interface PushResult {
   processed: number;
   failed: number;
   deferred: number;
+  /** Übertragung angehalten (nach Wiederherstellung einer Sicherung). */
+  held?: boolean;
 }
 
 /** Ein Auftrag kann noch nicht ausgeführt werden, weil ein anderer zuerst laufen muss. */
@@ -265,6 +267,7 @@ export async function pullFromSevdesk(db: DB, client: SevdeskClient): Promise<Pu
 /** Arbeitet die fälligen Aufträge der Outbox der Reihe nach ab. */
 export async function pushToSevdesk(db: DB, client: SevdeskClient, now = new Date()): Promise<PushResult> {
   const result: PushResult = { processed: 0, failed: 0, deferred: 0 };
+  if (outboxHeldSince(db)) return { ...result, held: true };
   let bookkeepingVersion: '1.0' | '2.0' | undefined;
   const version = async () => (bookkeepingVersion ??= await client.getBookkeepingVersion());
 

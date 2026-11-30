@@ -4,6 +4,12 @@ import { pathToFileURL } from 'node:url';
 import { basename, join, resolve, sep } from 'node:path';
 import { getSetting, openDatabase, setSetting, DB } from '../core/db';
 import { ErpService, IPC_METHODS, TokenStore } from '../core/service';
+import { createFileLogger, getLogger, setLogger } from '../core/logger';
+import { backupDirFor, createBackup, dailyBackupIfDue, finishRestore, listBackups, stageRestore } from '../core/backup';
+import { diagnosticReport } from '../core/diagnostics';
+
+/** Debug-Modus: Start mit --debug oder ERP_DEBUG=1 – ausführliches Log und Entwicklerwerkzeuge. */
+const DEBUG = process.argv.includes('--debug') || process.env.ERP_DEBUG === '1';
 
 /** Speichert Geheimnisse (API-Token, SMTP-Passwort) mit der Verschlüsselung des Betriebssystems (Keychain/DPAPI/libsecret). */
 function createTokenStore(db: DB, key = 'sevdesk_token'): TokenStore {
@@ -56,6 +62,12 @@ function createWindow(): void {
     },
   });
   win.setMenuBarVisibility(false);
+  if (DEBUG) win.webContents.openDevTools({ mode: 'detach' });
+  // Strg+Umschalt+I öffnet die Entwicklerwerkzeuge auch ohne Debug-Modus (für den Support).
+  win.webContents.on('before-input-event', (_e, input) => {
+    if (input.type === 'keyDown' && input.control && input.shift && input.key.toLowerCase() === 'i') win.webContents.toggleDevTools();
+  });
+  win.webContents.on('render-process-gone', (_e, details) => getLogger().error('renderer', 'Oberfläche abgestürzt', details));
   void win.loadFile(join(__dirname, '..', 'renderer', 'index.html'));
   // Externe Links im Standardbrowser öffnen, nie im App-Fenster.
   win.webContents.setWindowOpenHandler(({ url }) => {
@@ -76,18 +88,137 @@ if (customDataDir) {
   app.setPath('userData', customDataDir);
 }
 
+process.on('uncaughtException', (err) => getLogger().error('main', 'Unbehandelter Fehler', err));
+process.on('unhandledRejection', (reason) => getLogger().error('main', 'Unbehandelte Promise-Ablehnung', reason));
+
 app.whenReady().then(() => {
   const dataDir = app.getPath('userData');
+  const log = createFileLogger({ dir: join(dataDir, 'logs'), debug: DEBUG });
+  setLogger(log);
+  log.info('main', `Start ${app.getName()} ${app.getVersion()}`, {
+    electron: process.versions.electron, node: process.versions.node, platform: `${process.platform} ${process.arch}`, debug: DEBUG, dataDir,
+  });
   mkdirSync(join(dataDir, 'belege'), { recursive: true });
-  const db = openDatabase(join(dataDir, 'erp.sqlite'));
-  service = new ErpService(db, createTokenStore(db), undefined, { smtpPassword: createTokenStore(db, 'smtp_password') });
+  const dbFile = join(dataDir, 'erp.sqlite');
+  const backupDir = (d: DB) => backupDirFor(d, dataDir);
+  let db: DB;
+  try {
+    // Vor jeder Schemaänderung (= nach einem Update) eine Sicherung ziehen.
+    db = openDatabase(dbFile, {
+      beforeMigrate: (d, from, to) => {
+        log.info('db', `Migration ${from} → ${to}`);
+        createBackup(d, backupDir(d), 'vor-update');
+      },
+    });
+  } catch (e) {
+    log.error('db', 'Datenbank kann nicht geöffnet werden', e);
+    dialog.showErrorBox('Datenbank kann nicht geöffnet werden', `${(e as Error).message}\n\nDatei: ${dbFile}\nLog: ${log.file}`);
+    app.quit();
+    return;
+  }
+  try {
+    dailyBackupIfDue(db, backupDir(db));
+  } catch (e) {
+    log.error('backup', 'Tägliche Sicherung fehlgeschlagen', e);
+  }
+  service = new ErpService(db, createTokenStore(db), undefined, {
+    smtpPassword: createTokenStore(db, 'smtp_password'),
+    app: { version: app.getVersion(), debug: DEBUG, dataDir, logFile: log.file },
+  });
 
   ipcMain.handle('erp:call', async (_e, method: string, args: unknown[]) => {
     if (!(IPC_METHODS as readonly string[]).includes(method)) throw new Error(`Unbekannte Funktion ${method}`);
     const fn = (service as unknown as Record<string, (...a: unknown[]) => unknown>)[method];
-    const result = await fn.apply(service, Array.isArray(args) ? args : []);
-    if (method === 'saveSettings') scheduleSync();
-    return result;
+    const started = Date.now();
+    try {
+      const result = await fn.apply(service, Array.isArray(args) ? args : []);
+      if (method === 'saveSettings') scheduleSync();
+      log.debug('ipc', `${method} ok`, { ms: Date.now() - started });
+      return result;
+    } catch (e) {
+      // Fachliche Meldungen (z. B. Eingabe ungültig) sind erwartbar; mit Stack nur im Debug-Modus.
+      log.warn('ipc', `${method}: ${(e as Error).message}`, DEBUG ? { stack: (e as Error).stack } : undefined);
+      throw e;
+    }
+  });
+
+  // --- Datensicherung, Diagnose ---------------------------------------------------------
+  // Liste, „Jetzt sichern“ und Programminfo laufen über IPC_METHODS (ErpService). Hier nur, was
+  // native Dialoge, den Dateimanager oder einen Neustart braucht.
+  ipcMain.handle('erp:openBackupDir', () => {
+    const dir = backupDir(service.db);
+    mkdirSync(dir, { recursive: true });
+    return shell.openPath(dir);
+  });
+  ipcMain.handle('erp:openLogDir', () => shell.openPath(join(dataDir, 'logs')));
+  ipcMain.handle('erp:chooseBackupDir', async (e) => {
+    const win = BrowserWindow.fromWebContents(e.sender) ?? undefined;
+    const res = await dialog.showOpenDialog(win!, { title: 'Ordner für Sicherungen wählen (z. B. NAS)', properties: ['openDirectory', 'createDirectory'] });
+    if (res.canceled || !res.filePaths[0]) return null;
+    const dir = res.filePaths[0];
+    // gleich eine Sicherung schreiben, damit Schreibrechte sofort geprüft sind
+    createBackup(service.db, dir, 'manuell');
+    setSetting(service.db, 'backup_dir', dir);
+    log.info('backup', 'Sicherungsordner geändert', { dir });
+    return dir;
+  });
+  /** Spielt eine Sicherung ein (aus der Liste oder eine gewählte Datei) und startet die App neu. */
+  ipcMain.handle('erp:restoreBackup', async (e, name: string | null) => {
+    const win = BrowserWindow.fromWebContents(e.sender) ?? undefined;
+    let file: string | undefined;
+    if (name) {
+      file = listBackups(backupDir(service.db)).find((b) => b.name === name)?.file;
+      if (!file) throw new Error('Sicherung nicht gefunden');
+    } else {
+      const res = await dialog.showOpenDialog(win!, { title: 'Sicherung wählen', properties: ['openFile'], filters: [{ name: 'Sicherung', extensions: ['sqlite', 'db'] }] });
+      if (res.canceled || !res.filePaths[0]) return false;
+      file = res.filePaths[0];
+    }
+    // Erst eine geprüfte Kopie neben die Datenbank legen: die Sicherung „vor Wiederherstellung“
+    // räumt alte Sicherungen auf und könnte sonst genau die gewählte Quelle löschen.
+    const staged = stageRestore(file, dbFile);
+    const answer = await dialog.showMessageBox(win!, {
+      type: 'warning', buttons: ['Wiederherstellen', 'Abbrechen'], defaultId: 1, cancelId: 1,
+      title: 'Sicherung wiederherstellen',
+      message: `Den aktuellen Datenstand durch die Sicherung „${basename(file)}“ ersetzen?`,
+      detail: 'Der aktuelle Stand wird vorher selbst gesichert. Die App startet danach neu. Änderungen, die seitdem an SevDesk übertragen wurden, bleiben in SevDesk erhalten. Offene Übertragungen aus der Sicherung werden angehalten, bis du sie unter „Synchronisation“ freigibst oder verwirfst.',
+    });
+    if (answer.response !== 0) {
+      rmSync(staged, { force: true });
+      return false;
+    }
+    try {
+      createBackup(service.db, backupDir(service.db), 'vor-wiederherstellung');
+    } catch (err) {
+      rmSync(staged, { force: true });
+      throw err;
+    }
+    if (syncTimer) clearInterval(syncTimer);
+    service.db.close();
+    try {
+      const { pending } = finishRestore(staged, dbFile);
+      log.info('backup', 'Sicherung wiederhergestellt, Neustart', { file, pending });
+    } catch (err) {
+      log.error('backup', 'Wiederherstellung fehlgeschlagen', err);
+      dialog.showErrorBox('Wiederherstellung fehlgeschlagen', `${(err as Error).message}\n\nDie App startet neu.`);
+    }
+    app.relaunch();
+    app.exit(0);
+    return true;
+  });
+  ipcMain.handle('erp:saveDiagnostics', async (e) => {
+    const win = BrowserWindow.fromWebContents(e.sender) ?? undefined;
+    const stamp = new Date().toISOString().slice(0, 16).replace(/[:T]/g, '-');
+    const res = await dialog.showSaveDialog(win!, {
+      title: 'Diagnosebericht speichern', defaultPath: `Diagnose_${stamp}.txt`, filters: [{ name: 'Text', extensions: ['txt'] }],
+    });
+    if (res.canceled || !res.filePath) return null;
+    writeFileSync(res.filePath, diagnosticReport(service.db, {
+      appVersion: app.getVersion(), versions: { ...process.versions }, platform: `${process.platform} ${process.arch}`,
+      dataDir, backupDir: backupDir(service.db), logFile: log.file, debug: DEBUG,
+    }));
+    shell.showItemInFolder(res.filePath);
+    return res.filePath;
   });
 
   ipcMain.handle('erp:saveOrderPdf', async (e, orderId: number) => {

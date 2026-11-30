@@ -16,9 +16,21 @@ interface ErpBridge {
   pickOrderLogo(): Promise<string | null>;
   clearOrderLogo(): Promise<boolean>;
   previewOrderPdf(orderId: number | null): Promise<boolean>;
+  openBackupDir(): Promise<string>;
+  chooseBackupDir(): Promise<string | null>;
+  restoreBackup(name: string | null): Promise<boolean>;
+  saveDiagnostics(): Promise<string | null>;
+  openLogDir(): Promise<string>;
 }
 // Nicht "erp" nennen: contextBridge legt window.erp als globale Bindung an.
 const api = (window as unknown as { erp: ErpBridge }).erp;
+
+// Unerwartete Fehler der Oberfläche ins Log des Hauptprozesses schreiben (für Diagnosebericht und Support).
+window.addEventListener('error', (e) => void api.call('logRendererError', { message: e.message, stack: e.error?.stack, source: `${e.filename}:${e.lineno}` }).catch(() => {}));
+window.addEventListener('unhandledrejection', (e) => {
+  const r = e.reason as Error | undefined;
+  void api.call('logRendererError', { message: r?.message ?? String(e.reason), stack: r?.stack, source: 'promise' }).catch(() => {});
+});
 
 // ---------------------------------------------------------------------------
 // Hilfsfunktionen
@@ -57,7 +69,7 @@ const today = () => {
 
 const STATUS: Record<string, string> = {
   draft: 'Entwurf', ordered: 'Bestellt', partially_received: 'Teilweise geliefert', received: 'Geliefert',
-  cancelled: 'Storniert', issued: 'Ausgestellt', open: 'Offen', pending: 'Wartet', unclear: 'Unklar – bitte prüfen', transferred: 'In SevDesk', failed: 'Fehler', done: 'Erledigt',
+  cancelled: 'Storniert', issued: 'Ausgestellt', open: 'Offen', pending: 'Wartet', unclear: 'Unklar – bitte prüfen', transferred: 'In SevDesk', failed: 'Fehler', done: 'Erledigt', discarded: 'Verworfen',
 };
 const badge = (s: string) => h('span', { class: `badge ${s}` }, STATUS[s] ?? s);
 const DELIVERY: Record<string, string> = {
@@ -156,8 +168,9 @@ async function refreshFooter() {
       ? `Fehler: ${sync.lastError}`
       : `Letzter Abgleich: ${sync.lastPullAt ? new Date(sync.lastPullAt).toLocaleString('de-DE') : 'noch nie'}` +
         (sync.pending ? ` · ${sync.pending} offen` : '') +
+        (sync.heldSince ? ' · Übertragung angehalten' : '') +
         (sync.failed ? ` · ${sync.failed} Fehler` : '');
-  s.classList.toggle('error', Boolean(sync.lastError || sync.failed));
+  s.classList.toggle('error', Boolean(sync.lastError || sync.failed || sync.heldSince));
   const l = document.getElementById('license-status')!;
   l.textContent = lic.message;
   l.classList.toggle('error', !lic.canWrite);
@@ -1466,6 +1479,14 @@ async function syncView() {
   const [status, outbox, events] = await Promise.all([api.call('syncStatus'), api.call<any[]>('outbox'), api.call<any[]>('recentEvents')]);
   return h('div', {},
     h('h1', {}, 'Synchronisation'),
+    status.heldSince && h('div', { class: 'notice warn' },
+      h('strong', {}, 'Übertragung zu SevDesk angehalten. '),
+      `Seit ${new Date(status.heldSince.replace(' ', 'T') + 'Z').toLocaleString('de-DE')} ist eine Sicherung eingespielt. `,
+      `${status.heldEntries} offene oder fehlgeschlagene Vorgänge stammen aus der Sicherung und wurden eventuell schon übertragen – vor allem Bestandsänderungen würden sonst doppelt gebucht. `,
+      'Bitte in SevDesk prüfen und dann entscheiden. „Verwerfen“ betrifft nur diese Vorgänge, später erfasste bleiben erhalten; Belege kannst du danach einzeln unter Rechnungen klären.',
+      h('div', { class: 'toolbar mt' },
+        h('button', { onclick: async () => { if ((await run(() => api.call('releaseOutboxHold', false), 'Übertragung freigegeben')) !== undefined) go('sync'); } }, 'Offene Vorgänge senden'),
+        h('button', { class: 'secondary', onclick: async () => { if ((await run(() => api.call('releaseOutboxHold', true), 'Offene Vorgänge verworfen')) !== undefined) go('sync'); } }, 'Offene Vorgänge verwerfen'))),
     h('div', { class: 'card' },
       h('p', {}, status.lastResult ?? 'Noch kein Abgleich in dieser Sitzung.'),
       status.lastError && h('p', { class: 'error' }, status.lastError),
@@ -1509,6 +1530,40 @@ async function employeesCard(s: any) {
       h('tbody', {}, list.map(row), row(null))),
     h('div', { class: 'toolbar mt' }, h('span', {}, 'Standardsatz für Plan-Stunden:'), rate,
       h('button', { class: 'secondary', onclick: () => run(() => api.call('saveSettings', { default_hourly_cost: rate.value }), 'Standardsatz gespeichert') }, 'Übernehmen')));
+}
+
+const REASON: Record<string, string> = { taeglich: 'täglich', manuell: 'manuell', 'vor-update': 'vor Update', 'vor-wiederherstellung': 'vor Wiederherstellung' };
+
+/** Datensicherung, Diagnosebericht und Programminfo. */
+async function maintenanceCard() {
+  const [info, b] = await Promise.all([
+    api.call<{ version: string; debug: boolean; dataDir: string }>('appInfo'),
+    api.call<{ dir: string; custom: boolean; backups: { name: string; created: string; reason: string; size: number }[] }>('backups'),
+  ]);
+  const size = (n: number) => `${(n / 1024 / 1024).toLocaleString('de-DE', { maximumFractionDigits: 1 })} MB`;
+  const when = (iso: string) => `${deDate(iso.slice(0, 10))} ${iso.slice(11, 16)}`;
+  const list = b.backups.length
+    ? h('table', {}, h('thead', {}, h('tr', {}, h('th', {}, 'Erstellt'), h('th', {}, 'Anlass'), h('th', { class: 'num' }, 'Größe'), h('th', {}))),
+      h('tbody', {}, b.backups.slice(0, 10).map((x) => h('tr', {}, h('td', {}, when(x.created)), h('td', {}, REASON[x.reason] ?? x.reason),
+        h('td', { class: 'num' }, size(x.size)),
+        h('td', {}, h('button', { class: 'secondary small-btn', onclick: () => run(() => api.restoreBackup(x.name)) }, 'Wiederherstellen'))))))
+    : h('p', { class: 'muted small' }, 'Noch keine Sicherung vorhanden.');
+  return h('div', { class: 'card' }, h('h2', { class: 'mt0' }, 'Datensicherung & Support'),
+    h('p', { class: 'muted small' }, `Die App sichert die Datenbank täglich beim Start und vor jedem Update; die letzten 30 Sicherungen bleiben erhalten. Ordner: ${b.dir}`),
+    list,
+    b.backups.length > 10 && h('p', { class: 'muted small' }, `… und ${b.backups.length - 10} ältere im Sicherungsordner.`),
+    h('div', { class: 'toolbar mt' },
+      h('button', { class: 'secondary', onclick: async () => { if (await run(() => api.call('createBackup'), 'Sicherung erstellt')) go('settings'); } }, 'Jetzt sichern'),
+      h('button', { class: 'secondary', onclick: () => run(() => api.openBackupDir()) }, 'Ordner öffnen'),
+      h('button', { class: 'secondary', onclick: async () => { if (await run(() => api.chooseBackupDir(), 'Sicherungsordner geändert')) go('settings'); } }, 'Anderen Ordner wählen …'),
+      b.custom && h('button', { class: 'secondary', onclick: async () => { if (await run(() => api.call('resetBackupDir'), 'Standardordner wieder aktiv')) go('settings'); } }, 'Standardordner'),
+      h('button', { class: 'secondary', onclick: () => run(() => api.restoreBackup(null)) }, 'Aus Datei wiederherstellen …')),
+    h('h3', {}, 'Support'),
+    h('p', { class: 'muted small' }, 'Bei einem Problem den Diagnosebericht speichern und an den Support schicken. Er enthält Versionen, Zähler, Fehlermeldungen und das Protokoll, aber keine Passwörter, keine Stammdatenlisten und keine Belege.'),
+    h('div', { class: 'toolbar' },
+      h('button', { class: 'secondary', onclick: () => run(() => api.saveDiagnostics(), 'Diagnosebericht gespeichert') }, 'Diagnosebericht speichern'),
+      h('button', { class: 'secondary', onclick: () => run(() => api.openLogDir()) }, 'Logordner öffnen'),
+      h('span', { class: 'muted small' }, `Version ${info.version}${info.debug ? ' · Debug-Modus' : ''} · Daten: ${info.dataDir}`)));
 }
 
 async function settingsView() {
@@ -1688,6 +1743,7 @@ async function settingsView() {
       if (ok) smtpPass.value = '';
     } }, 'Einstellungen speichern')),
     await employeesCard(s),
+    await maintenanceCard(),
     h('div', { class: 'card' }, h('h2', { class: 'mt0' }, 'Lizenz'),
       h('p', {}, lic.message),
       field('Lizenzschlüssel', licKey),

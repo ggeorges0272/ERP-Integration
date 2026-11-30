@@ -1,4 +1,5 @@
 import { DB, getSetting, setSetting } from './db';
+import { getLogger } from './logger';
 import * as md from './masterdata';
 import * as po from './purchasing';
 import * as pj from './projects';
@@ -7,7 +8,8 @@ import * as mail from './mail';
 import * as dn from './deliveryNotes';
 import * as ts from './timesheets';
 import { extractPdfLines, matchSupplier, parseQuoteText } from './quoteParser';
-import { outboxSummary, retryFailed } from './outbox';
+import { heldEntries, outboxHeldSince, outboxSummary, releaseOutboxHold, retryFailed } from './outbox';
+import { backupDirFor, createBackup, listBackups } from './backup';
 import {
   companyKeysFromSevdesk,
   contactCategories,
@@ -85,6 +87,18 @@ export interface SyncStatus {
   lastError?: string;
   pending: number;
   failed: number;
+  /** Seit wann die Übertragung angehalten ist (nach Wiederherstellung einer Sicherung). */
+  heldSince?: string;
+  /** Davon offene Aufträge aus der eingespielten Sicherung. */
+  heldEntries: number;
+}
+
+/** Programminfo für die Oberfläche (setzt der Hauptprozess). */
+export interface AppInfo {
+  version: string;
+  debug: boolean;
+  dataDir: string;
+  logFile: string;
 }
 
 /**
@@ -100,7 +114,7 @@ export class ErpService {
     readonly db: DB,
     private readonly tokens: TokenStore,
     private readonly fetchFn?: FetchLike,
-    private readonly options: { smtpPassword?: TokenStore; mailer?: mail.Mailer } = {},
+    private readonly options: { smtpPassword?: TokenStore; mailer?: mail.Mailer; app?: AppInfo } = {},
   ) {}
 
   // --- Einstellungen & Lizenz -------------------------------------------------
@@ -470,14 +484,16 @@ export class ErpService {
       const pull = await pullFromSevdesk(this.db, client);
       await pj.refreshOpenProjects(this.db, client);
       this.lastResult =
-        `${push.processed} übertragen, ${push.failed} Fehler · ` +
+        (push.held ? 'Übertragung angehalten (Sicherung eingespielt) · ' : `${push.processed} übertragen, ${push.failed} Fehler · `) +
         `${pull.suppliers.created + pull.suppliers.updated} Lieferanten, ${pull.articles.created + pull.articles.updated} Artikel, ${pull.contacts} Kontakte abgeglichen` +
         (pull.suppliers.removed + pull.articles.removed
           ? `, ${pull.suppliers.removed + pull.articles.removed} in SevDesk gelöscht`
           : '');
       this.lastError = undefined;
+      getLogger().info('sync', 'Abgleich fertig', { result: this.lastResult });
     } catch (err) {
       this.lastError = (err as Error).message;
+      getLogger().error('sync', 'Abgleich fehlgeschlagen', err);
     } finally {
       this.syncing = false;
     }
@@ -490,10 +506,13 @@ export class ErpService {
     this.syncing = true;
     pushToSevdesk(this.db, this.client())
       .then((r) => {
-        this.lastResult = `${r.processed} übertragen, ${r.failed} Fehler`;
+        this.lastResult = r.held ? 'Übertragung angehalten (Sicherung eingespielt)' : `${r.processed} übertragen, ${r.failed} Fehler`;
         this.lastError = undefined;
       })
-      .catch((e) => (this.lastError = (e as Error).message))
+      .catch((e) => {
+        this.lastError = (e as Error).message;
+        getLogger().error('sync', 'Übertragung fehlgeschlagen', e);
+      })
       .finally(() => (this.syncing = false));
   }
 
@@ -506,8 +525,50 @@ export class ErpService {
       lastError: this.lastError,
       pending: o.pending,
       failed: o.failed,
+      heldSince: outboxHeldSince(this.db),
+      heldEntries: heldEntries(this.db).length,
     };
   }
+
+  /** Nach einer Wiederherstellung: offene Aufträge senden (`discard=false`) oder verwerfen. */
+  releaseOutboxHold = (discard: boolean) => {
+    const n = releaseOutboxHold(this.db, discard);
+    getLogger().info('sync', discard ? `Übertragung freigegeben, ${n} offene Aufträge verworfen` : 'Übertragung freigegeben');
+    if (!discard) this.kickPush();
+    return n;
+  };
+
+  /** Fehler aus der Oberfläche ins Protokoll schreiben. */
+  logRendererError = (info: { message?: string; stack?: string; source?: string }) => {
+    getLogger().error('renderer', String(info?.message ?? 'Fehler').slice(0, 1000), {
+      stack: info?.stack?.slice(0, 4000),
+      source: info?.source?.slice(0, 500),
+    });
+    return true;
+  };
+
+  // --- Datensicherung ----------------------------------------------------------
+  appInfo(): AppInfo {
+    if (!this.options.app) throw new Error('Programminfo nicht verfügbar');
+    return this.options.app;
+  }
+
+  backupDir(): string {
+    return backupDirFor(this.db, this.appInfo().dataDir);
+  }
+
+  backups() {
+    const dir = this.backupDir();
+    return { dir, custom: !!getSetting(this.db, 'backup_dir'), backups: listBackups(dir) };
+  }
+
+  createBackup = () => createBackup(this.db, this.backupDir(), 'manuell');
+
+  /** Zurück zum Standardordner für Sicherungen. */
+  resetBackupDir = () => {
+    setSetting(this.db, 'backup_dir', '');
+    return this.backupDir();
+  };
 
   outbox = () => outboxSummary(this.db).entries;
   retryFailed = () => retryFailed(this.db);
@@ -528,5 +589,6 @@ export const IPC_METHODS = [
   'listDeliveryNotes', 'getDeliveryNote', 'createDeliveryNote', 'updateDeliveryNote', 'deleteDeliveryDraft', 'issueDeliveryNote',
   'cancelDeliveryNote', 'deliveryDefaults', 'nextDeliveryNumber', 'setNextDeliveryNumber', 'deliverySourcePositions',
   'recordConfirmation', 'deliverySchedule', 'orderMail', 'sendOrderMail', 'setSmtpPassword', 'sendTestMail', 'receiveGoods', 'listInvoices', 'recordInvoice', 'resolveUnclearInvoice',
-  'syncNow', 'syncStatus', 'outbox', 'retryFailed', 'recentEvents',
+  'syncNow', 'syncStatus', 'outbox', 'retryFailed', 'releaseOutboxHold', 'recentEvents',
+  'appInfo', 'backups', 'createBackup', 'resetBackupDir', 'logRendererError',
 ] as const satisfies readonly (keyof ErpService)[];

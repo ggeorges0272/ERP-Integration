@@ -20,6 +20,8 @@ Sprache der Oberfläche, Fehlermeldungen und Doku: Deutsch.
 - Der API-Token darf nie geloggt oder im Klartext gespeichert werden, wenn `safeStorage`
   verfügbar ist.
 - Die Oberfläche hat keinen Node-Zugriff (`contextIsolation`, `sandbox`); neue Funktionen
-  müssen in `IPC_METHODS` (src/core/service.ts) freigegeben werden.
+  müssen in `IPC_METHODS` (src/core/service.ts) freigegeben werden. Nur was native Dialoge,
+  den Dateimanager oder einen Neustart braucht, bekommt einen eigenen `erp:*`-Kanal in
+  src/main/main.ts (Muster: `erp:saveOrderPdf`).
 - Der private Lizenzschlüssel darf nie ins Repository.
 - Geldbeträge auf 2 Nachkommastellen runden (`round` in client.ts).

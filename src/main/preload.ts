@@ -15,4 +15,9 @@ contextBridge.exposeInMainWorld('erp', {
   pickOrderLogo: () => ipcRenderer.invoke('erp:pickOrderLogo'),
   clearOrderLogo: () => ipcRenderer.invoke('erp:clearOrderLogo'),
   previewOrderPdf: (orderId: number | null) => ipcRenderer.invoke('erp:previewOrderPdf', orderId),
+  openBackupDir: () => ipcRenderer.invoke('erp:openBackupDir'),
+  chooseBackupDir: () => ipcRenderer.invoke('erp:chooseBackupDir'),
+  restoreBackup: (name: string | null) => ipcRenderer.invoke('erp:restoreBackup', name),
+  saveDiagnostics: () => ipcRenderer.invoke('erp:saveDiagnostics'),
+  openLogDir: () => ipcRenderer.invoke('erp:openLogDir'),
 });

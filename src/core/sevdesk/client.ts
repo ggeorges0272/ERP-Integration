@@ -1,3 +1,4 @@
+import { getLogger } from '../logger';
 /**
  * Schlanker Client für die SevDesk-API (v1).
  *
@@ -177,11 +178,16 @@ export class SevdeskClient {
     }
 
     let res: Response;
+    const started = Date.now();
+    const log = getLogger();
     try {
       res = await this.fetchFn(url.toString(), { method, headers, body });
     } catch (err) {
+      log.warn('sevdesk', `${method} ${path} nicht erreichbar`, { error: (err as Error).message, ms: Date.now() - started });
       throw new SevdeskError(`SevDesk nicht erreichbar: ${(err as Error).message}`, 0);
     }
+    // Der Token steht nur im Header und wird nie protokolliert.
+    log.debug('sevdesk', `${method} ${path} → ${res.status}`, { ms: Date.now() - started });
     let text: string;
     try {
       text = await res.text();
@@ -197,6 +203,7 @@ export class SevdeskClient {
       } catch {
         /* keine JSON-Antwort */
       }
+      log.warn('sevdesk', `${method} ${path} fehlgeschlagen (${res.status})`, { message: String(msg).slice(0, 500) });
       throw new SevdeskError(`SevDesk ${method} ${path} fehlgeschlagen (${res.status}): ${msg}`, res.status, text);
     }
     return (text ? JSON.parse(text) : {}) as T;
