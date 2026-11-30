@@ -1,0 +1,556 @@
+// Oberfläche der Desktop-App. Bewusst ohne Framework: schnell, keine Abhängigkeiten.
+// Alle Daten kommen über window.erp (siehe src/main/preload.ts) aus dem Hauptprozess.
+
+interface ErpBridge {
+  call<T = any>(method: string, ...args: unknown[]): Promise<T>;
+  saveOrderPdf(orderId: number): Promise<string | null>;
+  pickInvoiceFile(): Promise<string | null>;
+}
+const erp = (window as unknown as { erp: ErpBridge }).erp;
+
+// ---------------------------------------------------------------------------
+// Hilfsfunktionen
+// ---------------------------------------------------------------------------
+
+type Child = Node | string | number | null | undefined | false;
+function h<K extends keyof HTMLElementTagNameMap>(
+  tag: K,
+  attrs: Record<string, any> = {},
+  ...children: (Child | Child[])[]
+): HTMLElementTagNameMap[K] {
+  const el = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs)) {
+    if (v === undefined || v === null || v === false) continue;
+    if (k.startsWith('on') && typeof v === 'function') el.addEventListener(k.slice(2).toLowerCase(), v);
+    else if (k === 'class') el.className = v;
+    else if (k === 'value') (el as HTMLInputElement).value = String(v);
+    else el.setAttribute(k, v === true ? '' : String(v));
+  }
+  for (const c of children.flat()) {
+    if (c === null || c === undefined || c === false) continue;
+    el.append(c instanceof Node ? c : document.createTextNode(String(c)));
+  }
+  return el;
+}
+
+const eur = (n: number) => (n ?? 0).toLocaleString('de-DE', { style: 'currency', currency: 'EUR' });
+const num = (n: number) => (n ?? 0).toLocaleString('de-DE', { maximumFractionDigits: 3 });
+const deDate = (iso?: string | null) => (iso ? iso.slice(0, 10).split('-').reverse().join('.') : '–');
+const today = () => new Date().toISOString().slice(0, 10);
+
+const STATUS: Record<string, string> = {
+  draft: 'Entwurf', ordered: 'Bestellt', partially_received: 'Teilweise geliefert', received: 'Geliefert',
+  cancelled: 'Storniert', pending: 'Wartet', unclear: 'Unklar – bitte prüfen', transferred: 'In SevDesk', failed: 'Fehler', done: 'Erledigt',
+};
+const badge = (s: string) => h('span', { class: `badge ${s}` }, STATUS[s] ?? s);
+
+let toastTimer: number | undefined;
+function toast(msg: string, isError = false) {
+  const t = document.getElementById('toast')!;
+  t.textContent = msg;
+  t.className = `toast${isError ? ' error' : ''}`;
+  clearTimeout(toastTimer);
+  toastTimer = window.setTimeout(() => t.classList.add('hidden'), isError ? 7000 : 3500);
+}
+
+/** Führt eine Aktion aus und zeigt Fehler verständlich an. */
+async function run<T>(fn: () => Promise<T>, success?: string): Promise<T | undefined> {
+  try {
+    const r = await fn();
+    if (success) toast(success);
+    return r;
+  } catch (e) {
+    toast(String((e as Error).message).replace(/^Error invoking remote method '[^']+': (Error: )?/, ''), true);
+    return undefined;
+  }
+}
+
+function field(label: string, input: HTMLElement) {
+  return h('label', {}, label, input);
+}
+
+function readForm(root: HTMLElement): Record<string, string> {
+  const out: Record<string, string> = {};
+  root.querySelectorAll<HTMLInputElement>('[name]').forEach((el) => (out[el.name] = el.value));
+  return out;
+}
+
+// ---------------------------------------------------------------------------
+// Navigation
+// ---------------------------------------------------------------------------
+
+type View = (params?: any) => Promise<HTMLElement>;
+const views: Record<string, { label: string; render: View }> = {
+  dashboard: { label: 'Übersicht', render: dashboardView },
+  orders: { label: 'Bestellungen', render: ordersView },
+  invoices: { label: 'Lieferantenrechnungen', render: invoicesView },
+  articles: { label: 'Artikel & Lager', render: articlesView },
+  suppliers: { label: 'Lieferanten', render: suppliersView },
+  sync: { label: 'Synchronisation', render: syncView },
+  settings: { label: 'Einstellungen', render: settingsView },
+};
+let current = 'dashboard';
+
+async function go(view: string, params?: any) {
+  current = view;
+  document.querySelectorAll('nav a').forEach((a) => a.classList.toggle('active', (a as HTMLElement).dataset.view === view));
+  const main = document.getElementById('main')!;
+  const content = await run(() => (view === 'order' ? orderDetailView(params) : views[view].render(params)));
+  if (content) main.replaceChildren(content);
+}
+
+function buildNav() {
+  const nav = document.getElementById('nav')!;
+  for (const [key, v] of Object.entries(views)) {
+    nav.append(h('a', { 'data-view': key, onclick: () => go(key) }, v.label));
+  }
+}
+
+async function refreshFooter() {
+  const [sync, lic] = await Promise.all([erp.call('syncStatus'), erp.call('licenseStatus')]);
+  const s = document.getElementById('sync-status')!;
+  s.textContent = sync.running
+    ? 'Synchronisiere …'
+    : sync.lastError
+      ? `Fehler: ${sync.lastError}`
+      : `Letzter Abgleich: ${sync.lastPullAt ? new Date(sync.lastPullAt).toLocaleString('de-DE') : 'noch nie'}` +
+        (sync.pending ? ` · ${sync.pending} offen` : '') +
+        (sync.failed ? ` · ${sync.failed} Fehler` : '');
+  s.classList.toggle('error', Boolean(sync.lastError || sync.failed));
+  const l = document.getElementById('license-status')!;
+  l.textContent = lic.message;
+  l.classList.toggle('error', !lic.canWrite);
+}
+
+// ---------------------------------------------------------------------------
+// Übersicht
+// ---------------------------------------------------------------------------
+
+async function dashboardView() {
+  const [orders, low, sync, settings] = await Promise.all([
+    erp.call<any[]>('listOrders'),
+    erp.call<any[]>('articlesBelowMinStock'),
+    erp.call('syncStatus'),
+    erp.call('getSettings'),
+  ]);
+  const open = orders.filter((o) => o.status === 'ordered' || o.status === 'partially_received');
+  const stat = (value: string | number, label: string) => h('div', { class: 'card stat' }, h('div', { class: 'value' }, value), h('div', { class: 'label' }, label));
+  return h('div', {},
+    h('h1', {}, 'Übersicht'),
+    !settings.hasToken && h('div', { class: 'card' },
+      h('strong', {}, 'Willkommen! '),
+      'Hinterlege zuerst deinen SevDesk-API-Token in den ',
+      h('a', { href: '#', onclick: (e: Event) => (e.preventDefault(), go('settings')) }, 'Einstellungen'),
+      '. Danach werden Lieferanten und Artikel automatisch übernommen.'),
+    h('div', { class: 'grid' },
+      stat(open.length, 'offene Bestellungen'),
+      stat(eur(open.reduce((s, o) => s + o.total_net, 0)), 'offenes Bestellvolumen (netto)'),
+      stat(low.length, 'Artikel unter Mindestbestand'),
+      stat(sync.pending + sync.failed, 'Vorgänge warten auf SevDesk')),
+    h('h2', {}, 'Offene Bestellungen'),
+    ordersTable(open),
+    low.length > 0 && h('div', {},
+      h('h2', {}, 'Unter Mindestbestand'),
+      h('table', {},
+        h('thead', {}, h('tr', {}, h('th', {}, 'Artikel'), h('th', { class: 'num' }, 'Bestand'), h('th', { class: 'num' }, 'Mindestbestand'))),
+        h('tbody', {}, low.map((a) => h('tr', {}, h('td', {}, a.name), h('td', { class: 'num' }, num(a.stock)), h('td', { class: 'num' }, num(a.min_stock))))))),
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Bestellungen
+// ---------------------------------------------------------------------------
+
+function ordersTable(orders: any[]) {
+  if (!orders.length) return h('p', { class: 'muted' }, 'Keine Bestellungen.');
+  return h('table', {},
+    h('thead', {}, h('tr', {}, h('th', {}, 'Nummer'), h('th', {}, 'Lieferant'), h('th', {}, 'Status'), h('th', {}, 'Bestellt am'),
+      h('th', {}, 'Liefertermin'), h('th', { class: 'num' }, 'Netto'))),
+    h('tbody', {}, orders.map((o) =>
+      h('tr', { class: 'clickable', onclick: () => go('order', o.id) },
+        h('td', {}, o.number), h('td', {}, o.supplier_name), h('td', {}, badge(o.status)), h('td', {}, deDate(o.order_date)),
+        h('td', {}, deDate(o.expected_date)), h('td', { class: 'num' }, eur(o.total_net))))));
+}
+
+async function ordersView() {
+  const orders = await erp.call<any[]>('listOrders');
+  const filter = h('select', {},
+    h('option', { value: '' }, 'Alle Status'),
+    Object.entries(STATUS).slice(0, 5).map(([k, v]) => h('option', { value: k }, v)));
+  const tableBox = h('div', {}, ordersTable(orders));
+  filter.addEventListener('change', async () => {
+    const list = await erp.call<any[]>('listOrders', filter.value ? { status: filter.value } : {});
+    tableBox.replaceChildren(ordersTable(list));
+  });
+  return h('div', {},
+    h('h1', {}, 'Bestellungen'),
+    h('div', { class: 'toolbar' }, h('button', { onclick: () => go('order', null) }, '+ Neue Bestellung'), h('div', { class: 'spacer' }), filter),
+    tableBox);
+}
+
+async function orderDetailView(id: number | null) {
+  const [suppliers, articles] = await Promise.all([erp.call<any[]>('listSuppliers'), erp.call<any[]>('listArticles')]);
+  const order = id ? await erp.call('getOrder', id) : null;
+  if (!order || order.status === 'draft') return orderEditor(order, suppliers, articles);
+  return orderReadonly(order);
+}
+
+function orderEditor(order: any | null, suppliers: any[], articles: any[]) {
+  if (!suppliers.length) {
+    return h('div', {}, h('h1', {}, 'Neue Bestellung'),
+      h('p', {}, 'Es gibt noch keine Lieferanten. Synchronisiere mit SevDesk oder lege einen Lieferanten an.'),
+      h('button', { onclick: () => go('suppliers') }, 'Zu den Lieferanten'));
+  }
+  const supplier = h('select', { name: 'supplier_id' }, suppliers.map((s) => h('option', { value: s.id, selected: order?.supplier_id === s.id }, s.name)));
+  const expected = h('input', { type: 'date', name: 'expected_date', value: order?.expected_date ?? '' });
+  const notes = h('textarea', { name: 'notes' }, order?.notes ?? '');
+  const tbody = h('tbody', {});
+  const totalsBox = h('div', {});
+  const byId = new Map(articles.map((a) => [String(a.id), a]));
+
+  const recalc = () => {
+    let net = 0;
+    const tax = new Map<number, number>();
+    tbody.querySelectorAll('tr').forEach((tr) => {
+      const q = Number((tr.querySelector('[data-f=qty]') as HTMLInputElement).value || 0);
+      const p = Number((tr.querySelector('[data-f=price]') as HTMLInputElement).value || 0);
+      const t = Number((tr.querySelector('[data-f=tax]') as HTMLInputElement).value || 0);
+      const lineNet = q * p;
+      (tr.querySelector('[data-f=total]') as HTMLElement).textContent = eur(lineNet);
+      net += lineNet;
+      tax.set(t, (tax.get(t) ?? 0) + (lineNet * t) / 100);
+    });
+    const taxSum = [...tax.values()].reduce((a, b) => a + b, 0);
+    totalsBox.replaceChildren(h('table', { class: 'totals' }, h('tbody', {},
+      h('tr', {}, h('td', {}, 'Netto'), h('td', { class: 'num' }, eur(net))),
+      [...tax.entries()].map(([r, v]) => h('tr', {}, h('td', {}, `USt. ${r} %`), h('td', { class: 'num' }, eur(v)))),
+      h('tr', {}, h('td', {}, h('strong', {}, 'Gesamt')), h('td', { class: 'num' }, h('strong', {}, eur(net + taxSum)))))));
+  };
+
+  const addLine = (l: any = {}) => {
+    const art = h('select', { 'data-f': 'article' }, h('option', { value: '' }, '– freie Position –'),
+      articles.map((a) => h('option', { value: a.id, selected: l.article_id === a.id }, `${a.part_number ? a.part_number + ' · ' : ''}${a.name}`)));
+    const desc = h('input', { 'data-f': 'desc', value: l.description ?? '' });
+    const qty = h('input', { 'data-f': 'qty', type: 'number', min: '0', step: 'any', value: l.quantity ?? 1 });
+    const price = h('input', { 'data-f': 'price', type: 'number', min: '0', step: '0.01', value: l.unit_price_net ?? 0 });
+    const tax = h('input', { 'data-f': 'tax', type: 'number', min: '0', step: '1', value: l.tax_rate ?? 19 });
+    art.addEventListener('change', () => {
+      const a = byId.get(art.value);
+      if (a) { desc.value = a.name; price.value = String(a.purchase_price ?? 0); tax.value = String(a.tax_rate ?? 19); }
+      recalc();
+    });
+    const tr = h('tr', {}, h('td', {}, art), h('td', {}, desc), h('td', {}, qty), h('td', {}, price), h('td', {}, tax),
+      h('td', { class: 'num', 'data-f': 'total' }),
+      h('td', {}, h('button', { class: 'danger small-btn', onclick: () => (tr.remove(), recalc()) }, '✕')));
+    [qty, price, tax].forEach((i) => i.addEventListener('input', recalc));
+    tbody.append(tr);
+    recalc();
+  };
+  (order?.lines?.length ? order.lines : [{}]).forEach(addLine);
+
+  const collect = () => ({
+    supplier_id: Number(supplier.value),
+    expected_date: expected.value || null,
+    notes: notes.value || null,
+    lines: [...tbody.querySelectorAll('tr')].map((tr) => ({
+      article_id: Number((tr.querySelector('[data-f=article]') as HTMLSelectElement).value) || null,
+      description: (tr.querySelector('[data-f=desc]') as HTMLInputElement).value,
+      quantity: Number((tr.querySelector('[data-f=qty]') as HTMLInputElement).value),
+      unit_price_net: Number((tr.querySelector('[data-f=price]') as HTMLInputElement).value),
+      tax_rate: Number((tr.querySelector('[data-f=tax]') as HTMLInputElement).value),
+    })),
+  });
+  const save = async () => {
+    const r = await run(() => (order ? erp.call('updateOrder', order.id, collect()) : erp.call('createOrder', collect())), 'Gespeichert');
+    return r as any;
+  };
+
+  return h('div', {},
+    h('h1', {}, order ? `Bestellung ${order.number} (Entwurf)` : 'Neue Bestellung'),
+    h('div', { class: 'card form' }, field('Lieferant', supplier), field('Gewünschter Liefertermin', expected), field('Hinweise für den Lieferanten', notes)),
+    h('table', { class: 'lines' },
+      h('thead', {}, h('tr', {}, h('th', {}, 'Artikel'), h('th', {}, 'Bezeichnung'), h('th', {}, 'Menge'), h('th', {}, 'EK netto'), h('th', {}, 'USt. %'), h('th', { class: 'num' }, 'Gesamt'), h('th', {}))),
+      tbody),
+    h('div', { class: 'toolbar mt' }, h('button', { class: 'secondary', onclick: () => addLine() }, '+ Position')),
+    totalsBox,
+    h('div', { class: 'toolbar' },
+      h('button', { onclick: async () => { const r = await save(); if (r) go('order', r.id); } }, 'Speichern'),
+      h('button', { onclick: async () => {
+        const r = await save();
+        if (!r) return;
+        const placed = await run(() => erp.call('placeOrder', r.id), 'Bestellung ausgelöst');
+        if (placed) { await run(() => erp.saveOrderPdf(r.id)); go('order', r.id); }
+      } }, 'Speichern & bestellen (PDF)'),
+      h('div', { class: 'spacer' }),
+      order && h('button', { class: 'danger', onclick: async () => {
+        if (await run(() => erp.call('deleteDraft', order.id), 'Entwurf gelöscht') !== undefined) go('orders');
+      } }, 'Entwurf löschen'),
+      h('button', { class: 'secondary', onclick: () => go('orders') }, 'Zurück')));
+}
+
+function orderReadonly(o: any) {
+  const open = o.status === 'ordered' || o.status === 'partially_received';
+  const receiptInputs = new Map<number, HTMLInputElement>();
+  const lines = h('table', {},
+    h('thead', {}, h('tr', {}, h('th', {}, 'Pos.'), h('th', {}, 'Bezeichnung'), h('th', { class: 'num' }, 'Bestellt'),
+      h('th', { class: 'num' }, 'Geliefert'), h('th', { class: 'num' }, 'EK netto'), h('th', { class: 'num' }, 'Gesamt'),
+      open && h('th', {}, 'Jetzt eingegangen'))),
+    h('tbody', {}, o.lines.map((l: any) => {
+      const rest = Math.max(0, l.quantity - l.received_quantity);
+      const inp = h('input', { type: 'number', min: '0', step: 'any', value: rest });
+      receiptInputs.set(l.id, inp);
+      return h('tr', {}, h('td', {}, l.position), h('td', {}, l.description), h('td', { class: 'num' }, num(l.quantity)),
+        h('td', { class: 'num' }, num(l.received_quantity)), h('td', { class: 'num' }, eur(l.unit_price_net)),
+        h('td', { class: 'num' }, eur(l.quantity * l.unit_price_net)), open && h('td', {}, inp));
+    })));
+
+  const receiptBox = open ? (() => {
+    const date = h('input', { type: 'date', value: today() });
+    const note = h('input', { placeholder: 'Lieferschein-Nr. (optional)' });
+    return h('div', { class: 'card' }, h('h2', { class: 'mt0' }, 'Wareneingang buchen'),
+      h('div', { class: 'form' }, field('Eingangsdatum', date), field('Lieferschein', note)),
+      h('div', { class: 'toolbar mt' }, h('button', { onclick: async () => {
+        const r = await run(() => erp.call('receiveGoods', {
+          order_id: o.id, receipt_date: date.value, delivery_note: note.value || null,
+          lines: [...receiptInputs.entries()].map(([id, i]) => ({ order_line_id: id, quantity: Number(i.value || 0) })),
+        }), 'Wareneingang gebucht, Bestand aktualisiert');
+        if (r) go('order', o.id);
+      } }, 'Wareneingang buchen')));
+  })() : null;
+
+  const invoiceBox = o.status !== 'cancelled' ? (() => {
+    const nr = h('input', { placeholder: 'Rechnungsnummer des Lieferanten' });
+    const date = h('input', { type: 'date', value: today() });
+    const due = h('input', { type: 'date' });
+    let filePath: string | null = null;
+    const fileLabel = h('span', { class: 'muted small' }, 'keine Datei');
+    return h('div', { class: 'card' }, h('h2', { class: 'mt0' }, 'Lieferantenrechnung erfassen'),
+      h('p', { class: 'muted small' }, `Beträge werden aus der Bestellung übernommen (${eur(o.totals.net)} netto) und als Beleg an SevDesk übertragen.`),
+      h('div', { class: 'form' }, field('Rechnungsnummer', nr), field('Rechnungsdatum', date), field('Fällig am', due)),
+      h('div', { class: 'toolbar mt' },
+        h('button', { class: 'secondary', onclick: async () => { filePath = await erp.pickInvoiceFile(); fileLabel.textContent = filePath ? filePath.split(/[\\/]/).pop()! : 'keine Datei'; } }, 'Rechnungs-PDF anhängen'),
+        fileLabel, h('div', { class: 'spacer' }),
+        h('button', { onclick: async () => {
+          const r = await run(() => erp.call('recordInvoice', { order_id: o.id, invoice_number: nr.value, invoice_date: date.value, due_date: due.value || null, file_path: filePath }),
+            'Rechnung erfasst, Übertragung an SevDesk läuft');
+          if (r) go('order', o.id);
+        } }, 'Rechnung erfassen')));
+  })() : null;
+
+  return h('div', {},
+    h('div', { class: 'toolbar' }, h('h1', { class: 'm0' }, `Bestellung ${o.number}`), badge(o.status), h('div', { class: 'spacer' }),
+      h('button', { class: 'secondary', onclick: () => run(() => erp.saveOrderPdf(o.id)) }, 'PDF speichern'),
+      o.status === 'ordered' && h('button', { class: 'danger', onclick: async () => { if (await run(() => erp.call('cancelOrder', o.id), 'Storniert')) go('order', o.id); } }, 'Stornieren'),
+      h('button', { class: 'secondary', onclick: () => go('orders') }, 'Zurück')),
+    h('div', { class: 'card grid' },
+      h('div', {}, h('div', { class: 'muted small' }, 'Lieferant'), o.supplier.name),
+      h('div', {}, h('div', { class: 'muted small' }, 'Bestellt am'), deDate(o.order_date)),
+      h('div', {}, h('div', { class: 'muted small' }, 'Liefertermin'), deDate(o.expected_date)),
+      h('div', {}, h('div', { class: 'muted small' }, 'Summe'), `${eur(o.totals.net)} netto · ${eur(o.totals.gross)} brutto`)),
+    lines,
+    receiptBox,
+    o.receipts.length > 0 && h('div', {}, h('h2', {}, 'Wareneingänge'),
+      h('ul', {}, o.receipts.map((r: any) => h('li', {}, `${deDate(r.receipt_date)}${r.delivery_note ? ' · Lieferschein ' + r.delivery_note : ''}`)))),
+    o.invoices.length > 0 && h('div', {}, h('h2', {}, 'Rechnungen'),
+      h('ul', {}, o.invoices.map((i: any) => h('li', {}, `${i.invoice_number} vom ${deDate(i.invoice_date)} · ${eur(i.sum_gross)} `, badge(i.status), i.error ? h('span', { class: 'error small' }, ' ' + i.error) : null)))),
+    invoiceBox);
+}
+
+// ---------------------------------------------------------------------------
+// Lieferantenrechnungen
+// ---------------------------------------------------------------------------
+
+async function invoicesView() {
+  const [list, suppliers] = await Promise.all([erp.call<any[]>('listInvoices'), erp.call<any[]>('listSuppliers')]);
+  const form = h('div', { class: 'card form' },
+    field('Lieferant', h('select', { name: 'supplier_id' }, suppliers.map((s) => h('option', { value: s.id }, s.name)))),
+    field('Rechnungsnummer', h('input', { name: 'invoice_number' })),
+    field('Rechnungsdatum', h('input', { name: 'invoice_date', type: 'date', value: today() })),
+    field('Fällig am', h('input', { name: 'due_date', type: 'date' })),
+    field('Netto-Betrag', h('input', { name: 'net', type: 'number', step: '0.01' })),
+    field('USt. %', h('input', { name: 'tax', type: 'number', value: 19 })));
+  return h('div', {},
+    h('h1', {}, 'Lieferantenrechnungen'),
+    h('p', { class: 'muted' }, 'Rechnungen zu Bestellungen erfasst du direkt in der Bestellung. Hier kannst du Rechnungen ohne Bestellung erfassen.'),
+    suppliers.length ? h('div', {}, form, h('div', { class: 'toolbar' }, h('button', { onclick: async () => {
+      const f = readForm(form);
+      const r = await run(() => erp.call('recordInvoice', { supplier_id: Number(f.supplier_id), invoice_number: f.invoice_number,
+        invoice_date: f.invoice_date, due_date: f.due_date || null, positions: [{ net: Number(f.net), taxRate: Number(f.tax) }] }), 'Rechnung erfasst');
+      if (r) go('invoices');
+    } }, 'Rechnung erfassen'))) : null,
+    list.length ? h('table', {},
+      h('thead', {}, h('tr', {}, h('th', {}, 'Rechnung'), h('th', {}, 'Lieferant'), h('th', {}, 'Bestellung'), h('th', {}, 'Datum'), h('th', { class: 'num' }, 'Brutto'), h('th', {}, 'Status'))),
+      h('tbody', {}, list.map((i) => h('tr', {}, h('td', {}, i.invoice_number), h('td', {}, i.supplier_name), h('td', {}, i.order_number ?? '–'),
+        h('td', {}, deDate(i.invoice_date)), h('td', { class: 'num' }, eur(i.sum_gross)),
+        h('td', {}, badge(i.status), i.error ? h('div', { class: 'error small' }, i.error) : null,
+          i.status === 'unclear' && h('div', { class: 'toolbar mt' },
+            h('button', { class: 'secondary small-btn', onclick: async () => {
+              if (await run(() => erp.call('resolveUnclearInvoice', i.id, true), 'Als übertragen markiert')) go('invoices');
+            } }, 'Ist in SevDesk vorhanden'),
+            h('button', { class: 'secondary small-btn', onclick: async () => {
+              if (await run(() => erp.call('resolveUnclearInvoice', i.id, false), 'Wird erneut gesendet')) go('invoices');
+            } }, 'Fehlt – erneut senden'))))))) : h('p', { class: 'muted' }, 'Noch keine Rechnungen erfasst.'));
+}
+
+// ---------------------------------------------------------------------------
+// Artikel & Lager
+// ---------------------------------------------------------------------------
+
+async function articlesView() {
+  const articles = await erp.call<any[]>('listArticles');
+  const form = h('div', { class: 'card form' },
+    field('Bezeichnung', h('input', { name: 'name' })), field('Artikelnummer', h('input', { name: 'part_number' })),
+    field('EK netto', h('input', { name: 'purchase_price', type: 'number', step: '0.01' })),
+    field('VK netto', h('input', { name: 'sale_price_net', type: 'number', step: '0.01' })),
+    field('USt. %', h('input', { name: 'tax_rate', type: 'number', value: 19 })),
+    field('Mindestbestand', h('input', { name: 'min_stock', type: 'number', step: 'any' })));
+  const saveBtn = h('button', { onclick: async () => {
+    const f = readForm(form);
+    const r = await run(() => erp.call('createArticle', { name: f.name, part_number: f.part_number || null,
+      purchase_price: Number(f.purchase_price || 0), sale_price_net: f.sale_price_net ? Number(f.sale_price_net) : null,
+      tax_rate: Number(f.tax_rate || 19), min_stock: f.min_stock ? Number(f.min_stock) : null }), 'Artikel angelegt, wird in SevDesk angelegt');
+    if (r) go('articles');
+  } }, 'Artikel speichern');
+  const newBox = h('div', { class: 'hidden' }, form, h('div', { class: 'toolbar' }, saveBtn));
+  return h('div', {},
+    h('h1', {}, 'Artikel & Lager'),
+    h('div', { class: 'toolbar' }, h('button', { class: 'secondary', onclick: () => newBox.classList.toggle('hidden') }, '+ Neuer Artikel')),
+    newBox,
+    articles.length ? h('table', {},
+      h('thead', {}, h('tr', {}, h('th', {}, 'Nr.'), h('th', {}, 'Bezeichnung'), h('th', { class: 'num' }, 'EK netto'), h('th', { class: 'num' }, 'Bestand'),
+        h('th', {}, 'Mindestbestand'), h('th', {}, 'Korrektur'), h('th', {}, 'SevDesk'))),
+      h('tbody', {}, articles.map((a) => {
+        const min = h('input', { type: 'number', step: 'any', value: a.min_stock ?? '', class: 'w90' });
+        min.addEventListener('change', () => run(() => erp.call('updateArticle', a.id, { min_stock: min.value === '' ? null : Number(min.value) }), 'Mindestbestand gespeichert'));
+        const delta = h('input', { type: 'number', step: 'any', placeholder: '±', class: 'w70' });
+        const reason = h('input', { placeholder: 'Grund', class: 'w110' });
+        return h('tr', {}, h('td', {}, a.part_number ?? ''), h('td', {}, a.name), h('td', { class: 'num' }, eur(a.purchase_price)),
+          h('td', { class: 'num' }, a.stock_enabled ? num(a.stock) : h('span', { class: 'muted' }, 'kein Lager')), h('td', {}, min),
+          h('td', {}, delta, ' ', reason, ' ', h('button', { class: 'secondary small-btn', onclick: async () => {
+            const d = Number(delta.value);
+            if (!d) return;
+            if (await run(() => erp.call('adjustStock', a.id, d, reason.value || 'Korrektur'), 'Bestand korrigiert') !== undefined) go('articles');
+          } }, 'Buchen')),
+          h('td', {}, a.sevdesk_id ? h('span', { class: 'badge done' }, 'verbunden') : badge('pending')));
+      }))) : h('p', { class: 'muted' }, 'Noch keine Artikel. Synchronisiere mit SevDesk oder lege einen an.'));
+}
+
+// ---------------------------------------------------------------------------
+// Lieferanten
+// ---------------------------------------------------------------------------
+
+async function suppliersView() {
+  const list = await erp.call<any[]>('listSuppliers');
+  const form = h('div', { class: 'card form' },
+    field('Name', h('input', { name: 'name' })), field('Kundennr. beim Lieferanten', h('input', { name: 'customer_number' })),
+    field('E-Mail für Bestellungen', h('input', { name: 'email', type: 'email' })), field('Straße', h('input', { name: 'street' })),
+    field('PLZ', h('input', { name: 'zip' })), field('Ort', h('input', { name: 'city' })), field('Land', h('input', { name: 'country' })));
+  return h('div', {},
+    h('h1', {}, 'Lieferanten'),
+    h('p', { class: 'muted' }, 'Lieferanten kommen aus SevDesk (Kategorie „Lieferant“). Neue Lieferanten werden auch in SevDesk angelegt. Adresse und E-Mail werden für das Bestell-PDF genutzt.'),
+    form,
+    h('div', { class: 'toolbar' }, h('button', { onclick: async () => {
+      if (await run(() => erp.call('createSupplier', readForm(form)), 'Lieferant angelegt')) go('suppliers');
+    } }, 'Lieferant anlegen')),
+    list.length ? h('table', {},
+      h('thead', {}, h('tr', {}, h('th', {}, 'Name'), h('th', {}, 'Adresse'), h('th', {}, 'E-Mail'), h('th', {}, 'SevDesk'), h('th', {}))),
+      h('tbody', {}, list.map((s) => h('tr', {}, h('td', {}, s.name), h('td', {}, [s.street, [s.zip, s.city].filter(Boolean).join(' ')].filter(Boolean).join(', ')),
+        h('td', {}, s.email ?? ''), h('td', {}, s.sevdesk_id ? h('span', { class: 'badge done' }, 'verbunden') : badge('pending')),
+        h('td', {}, h('button', { class: 'secondary small-btn', onclick: () => editSupplier(s) }, 'Adresse bearbeiten')))))) : h('p', { class: 'muted' }, 'Noch keine Lieferanten.'));
+}
+
+function editSupplier(s: any) {
+  const form = h('div', { class: 'card form' },
+    field('E-Mail', h('input', { name: 'email', value: s.email ?? '' })), field('Straße', h('input', { name: 'street', value: s.street ?? '' })),
+    field('PLZ', h('input', { name: 'zip', value: s.zip ?? '' })), field('Ort', h('input', { name: 'city', value: s.city ?? '' })),
+    field('Land', h('input', { name: 'country', value: s.country ?? '' })));
+  document.getElementById('main')!.replaceChildren(h('div', {}, h('h1', {}, s.name), form,
+    h('div', { class: 'toolbar' },
+      h('button', { onclick: async () => { if (await run(() => erp.call('updateSupplier', s.id, readForm(form)), 'Gespeichert')) go('suppliers'); } }, 'Speichern'),
+      h('button', { class: 'secondary', onclick: () => go('suppliers') }, 'Zurück'))));
+}
+
+// ---------------------------------------------------------------------------
+// Synchronisation
+// ---------------------------------------------------------------------------
+
+const OUTBOX_LABEL: Record<string, string> = {
+  create_supplier: 'Lieferant anlegen', create_article: 'Artikel anlegen', stock_delta: 'Bestand ändern', supplier_invoice: 'Beleg übertragen',
+};
+
+async function syncView() {
+  const [status, outbox, events] = await Promise.all([erp.call('syncStatus'), erp.call<any[]>('outbox'), erp.call<any[]>('recentEvents')]);
+  return h('div', {},
+    h('h1', {}, 'Synchronisation'),
+    h('div', { class: 'card' },
+      h('p', {}, status.lastResult ?? 'Noch kein Abgleich in dieser Sitzung.'),
+      status.lastError && h('p', { class: 'error' }, status.lastError),
+      h('div', { class: 'toolbar' },
+        h('button', { onclick: async () => { await run(() => erp.call('syncNow')); go('sync'); } }, 'Jetzt synchronisieren'),
+        status.failed > 0 && h('button', { class: 'secondary', onclick: async () => { await run(() => erp.call('retryFailed'), 'Fehlgeschlagene Vorgänge neu eingereiht'); go('sync'); } }, 'Fehlgeschlagene erneut versuchen'))),
+    h('h2', {}, 'Warteschlange Richtung SevDesk'),
+    outbox.length ? h('table', {},
+      h('thead', {}, h('tr', {}, h('th', {}, 'Vorgang'), h('th', {}, 'Status'), h('th', { class: 'num' }, 'Versuche'), h('th', {}, 'Letzter Fehler'))),
+      h('tbody', {}, outbox.map((e) => h('tr', {}, h('td', {}, OUTBOX_LABEL[e.type] ?? e.type), h('td', {}, badge(e.status)),
+        h('td', { class: 'num' }, e.attempts), h('td', { class: 'error small' }, e.last_error ?? ''))))) : h('p', { class: 'muted' }, 'Alles übertragen.'),
+    h('h2', {}, 'Protokoll'),
+    h('table', {}, h('tbody', {}, events.map((e) => h('tr', {}, h('td', { class: 'muted small w170' }, new Date(e.created_at + 'Z').toLocaleString('de-DE')), h('td', {}, e.message))))));
+}
+
+// ---------------------------------------------------------------------------
+// Einstellungen
+// ---------------------------------------------------------------------------
+
+async function settingsView() {
+  const [s, lic] = await Promise.all([erp.call('getSettings'), erp.call('licenseStatus')]);
+  const token = h('input', { type: 'password', placeholder: s.hasToken ? '•••••••• (hinterlegt)' : 'API-Token aus SevDesk' });
+  const inp = (name: string, extra: Record<string, any> = {}) => h('input', { name, value: s[name] ?? '', ...extra });
+  const company = h('div', { class: 'form' },
+    field('Firmenname', inp('company_name')), field('Straße', inp('company_street')), field('PLZ und Ort', inp('company_zip_city')),
+    field('E-Mail', inp('company_email')), field('Telefon', inp('company_phone')), field('USt-IdNr.', inp('company_vat_id')));
+  const tech = h('div', { class: 'form' },
+    field('Präfix Bestellnummer', inp('order_prefix', { placeholder: 'B' })),
+    field('Buchungskonto für Wareneinkauf (ID in SevDesk)', inp('voucher_account_id', { placeholder: 'z. B. ID des Kontos 3400' })),
+    field('Steuerregel für Belege (Buchhaltung 2.0)', inp('voucher_tax_rule_id', { placeholder: '9 = Vorsteuerabziehbare Aufwendungen' })),
+    field('Abgleich alle … Minuten', inp('sync_interval_minutes', { type: 'number', min: '5', placeholder: '15' })),
+    field('API-Adresse (nur für Tests ändern)', inp('sevdesk_base_url', { placeholder: 'https://my.sevdesk.de/api/v1' })));
+  const licKey = h('textarea', { placeholder: 'Lizenzschlüssel einfügen' });
+
+  return h('div', {},
+    h('h1', {}, 'Einstellungen'),
+    h('div', { class: 'card' }, h('h2', { class: 'mt0' }, 'Verbindung zu SevDesk'),
+      h('p', { class: 'muted small' }, 'Den API-Token findest du in SevDesk unter Einstellungen › Benutzer. Er wird verschlüsselt auf diesem Rechner gespeichert.'),
+      field('API-Token', token),
+      h('div', { class: 'toolbar mt' },
+        h('button', { onclick: async () => {
+          if (token.value) await run(() => erp.call('setToken', token.value));
+          const r = await run(() => erp.call('testConnection'));
+          if (r) { toast(`Verbindung ok (Buchhaltung ${r.bookkeepingVersion})`); await run(() => erp.call('syncNow')); refreshFooter(); }
+        } }, 'Speichern & Verbindung testen'))),
+    h('div', { class: 'card' }, h('h2', { class: 'mt0' }, 'Firmendaten für Bestellungen'), company),
+    h('div', { class: 'card' }, h('h2', { class: 'mt0' }, 'Buchhaltung & Abgleich'), tech),
+    h('div', { class: 'toolbar' }, h('button', { onclick: () => run(() => erp.call('saveSettings', { ...readForm(company), ...readForm(tech) }), 'Einstellungen gespeichert') }, 'Einstellungen speichern')),
+    h('div', { class: 'card' }, h('h2', { class: 'mt0' }, 'Lizenz'),
+      h('p', {}, lic.message),
+      field('Lizenzschlüssel', licKey),
+      h('div', { class: 'toolbar mt' }, h('button', { onclick: async () => {
+        if (await run(() => erp.call('activateLicense', licKey.value), 'Lizenz aktiviert')) { refreshFooter(); go('settings'); }
+      } }, 'Lizenz aktivieren'))));
+}
+
+// ---------------------------------------------------------------------------
+// Start
+// ---------------------------------------------------------------------------
+
+buildNav();
+document.getElementById('sync-btn')!.addEventListener('click', async () => {
+  const btn = document.getElementById('sync-btn') as HTMLButtonElement;
+  btn.disabled = true;
+  await run(() => erp.call('syncNow'));
+  btn.disabled = false;
+  await refreshFooter();
+  go(current === 'order' ? 'orders' : current);
+});
+go('dashboard');
+refreshFooter();
+setInterval(refreshFooter, 15_000);

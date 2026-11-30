@@ -1,0 +1,433 @@
+import { DB, getSetting, logEvent, setSetting } from './db';
+import { getArticle, getSupplier, Supplier } from './masterdata';
+import { enqueue } from './outbox';
+import { round } from './sevdesk/client';
+
+export type OrderStatus = 'draft' | 'ordered' | 'partially_received' | 'received' | 'cancelled';
+
+export const ORDER_STATUS_LABEL: Record<OrderStatus, string> = {
+  draft: 'Entwurf',
+  ordered: 'Bestellt',
+  partially_received: 'Teilweise geliefert',
+  received: 'Geliefert',
+  cancelled: 'Storniert',
+};
+
+export interface PurchaseOrder {
+  id: number;
+  number: string;
+  supplier_id: number;
+  status: OrderStatus;
+  order_date: string | null;
+  expected_date: string | null;
+  notes: string | null;
+  created_at: string;
+}
+
+export interface PurchaseOrderLine {
+  id: number;
+  order_id: number;
+  position: number;
+  article_id: number | null;
+  description: string;
+  quantity: number;
+  unit_price_net: number;
+  tax_rate: number;
+  received_quantity: number;
+}
+
+export interface OrderLineInput {
+  article_id?: number | null;
+  description?: string;
+  quantity: number;
+  unit_price_net?: number;
+  tax_rate?: number;
+}
+
+export interface OrderInput {
+  supplier_id: number;
+  expected_date?: string | null;
+  notes?: string | null;
+  lines: OrderLineInput[];
+}
+
+export interface OrderTotals {
+  net: number;
+  tax: number;
+  gross: number;
+  byTaxRate: { taxRate: number; net: number; tax: number }[];
+}
+
+export interface OrderDetail extends PurchaseOrder {
+  supplier: Supplier;
+  lines: PurchaseOrderLine[];
+  totals: OrderTotals;
+  receipts: { id: number; receipt_date: string; delivery_note: string | null }[];
+  invoices: SupplierInvoice[];
+}
+
+export interface OrderListItem extends PurchaseOrder {
+  supplier_name: string;
+  total_net: number;
+}
+
+export interface SupplierInvoice {
+  id: number;
+  order_id: number | null;
+  supplier_id: number;
+  invoice_number: string;
+  invoice_date: string;
+  due_date: string | null;
+  sum_net: number;
+  sum_tax: number;
+  sum_gross: number;
+  tax_breakdown: string;
+  file_path: string | null;
+  sevdesk_voucher_id: string | null;
+  status: 'pending' | 'transferred' | 'failed' | 'unclear';
+  error: string | null;
+}
+
+// ---------------------------------------------------------------------------
+// Bestellungen
+// ---------------------------------------------------------------------------
+
+export function nextOrderNumber(db: DB, now = new Date()): string {
+  const year = now.getFullYear();
+  const key = `order_counter_${year}`;
+  const n = Number(getSetting(db, key) ?? '0') + 1;
+  setSetting(db, key, String(n));
+  const prefix = getSetting(db, 'order_prefix') ?? 'B';
+  return `${prefix}-${year}-${String(n).padStart(4, '0')}`;
+}
+
+function validateLines(db: DB, lines: OrderLineInput[]): Required<OrderLineInput>[] {
+  if (!lines?.length) throw new Error('Die Bestellung braucht mindestens eine Position');
+  return lines.map((l, i) => {
+    const qty = Number(l.quantity);
+    if (!(qty > 0)) throw new Error(`Position ${i + 1}: Menge muss größer als 0 sein`);
+    const article = l.article_id ? getArticle(db, l.article_id) : undefined;
+    const description = (l.description?.trim() || article?.name || '').trim();
+    if (!description) throw new Error(`Position ${i + 1}: Artikel oder Beschreibung fehlt`);
+    const price = l.unit_price_net ?? article?.purchase_price ?? 0;
+    if (!(price >= 0)) throw new Error(`Position ${i + 1}: Preis ungültig`);
+    return {
+      article_id: article?.id ?? null,
+      description,
+      quantity: qty,
+      unit_price_net: Number(price),
+      tax_rate: Number(l.tax_rate ?? article?.tax_rate ?? 19),
+    };
+  });
+}
+
+function insertLines(db: DB, orderId: number, lines: Required<OrderLineInput>[]): void {
+  const stmt = db.prepare(
+    `INSERT INTO purchase_order_lines (order_id, position, article_id, description, quantity, unit_price_net, tax_rate)
+     VALUES (?, ?, ?, ?, ?, ?, ?)`,
+  );
+  lines.forEach((l, i) => stmt.run(orderId, i + 1, l.article_id, l.description, l.quantity, l.unit_price_net, l.tax_rate));
+}
+
+export function createOrder(db: DB, input: OrderInput): OrderDetail {
+  getSupplier(db, input.supplier_id);
+  const lines = validateLines(db, input.lines);
+  return db.transaction(() => {
+    const number = nextOrderNumber(db);
+    const info = db
+      .prepare(`INSERT INTO purchase_orders (number, supplier_id, expected_date, notes) VALUES (?, ?, ?, ?)`)
+      .run(number, input.supplier_id, input.expected_date ?? null, input.notes ?? null);
+    const id = Number(info.lastInsertRowid);
+    insertLines(db, id, lines);
+    logEvent(db, 'order.created', `Bestellung ${number} angelegt`, { id });
+    return getOrder(db, id);
+  })();
+}
+
+export function updateOrder(db: DB, id: number, input: OrderInput): OrderDetail {
+  const order = getOrderRow(db, id);
+  if (order.status !== 'draft') throw new Error('Nur Entwürfe können bearbeitet werden');
+  getSupplier(db, input.supplier_id);
+  const lines = validateLines(db, input.lines);
+  return db.transaction(() => {
+    db.prepare(
+      `UPDATE purchase_orders SET supplier_id = ?, expected_date = ?, notes = ?, updated_at = datetime('now') WHERE id = ?`,
+    ).run(input.supplier_id, input.expected_date ?? null, input.notes ?? null, id);
+    db.prepare('DELETE FROM purchase_order_lines WHERE order_id = ?').run(id);
+    insertLines(db, id, lines);
+    return getOrder(db, id);
+  })();
+}
+
+export function deleteDraft(db: DB, id: number): void {
+  const order = getOrderRow(db, id);
+  if (order.status !== 'draft') throw new Error('Nur Entwürfe können gelöscht werden');
+  db.prepare('DELETE FROM purchase_orders WHERE id = ?').run(id);
+}
+
+/** Entwurf → bestellt. Die PDF-Erzeugung übernimmt die Oberfläche/Hauptprozess. */
+export function placeOrder(db: DB, id: number, today = isoToday()): OrderDetail {
+  const order = getOrderRow(db, id);
+  if (order.status !== 'draft') throw new Error('Bestellung wurde bereits ausgelöst');
+  db.prepare(`UPDATE purchase_orders SET status = 'ordered', order_date = ?, updated_at = datetime('now') WHERE id = ?`).run(
+    today,
+    id,
+  );
+  logEvent(db, 'order.placed', `Bestellung ${order.number} ausgelöst`, { id });
+  return getOrder(db, id);
+}
+
+export function cancelOrder(db: DB, id: number): OrderDetail {
+  const order = getOrderRow(db, id);
+  if (order.status !== 'ordered' && order.status !== 'draft') {
+    throw new Error('Nur Bestellungen ohne Wareneingang können storniert werden');
+  }
+  db.prepare(`UPDATE purchase_orders SET status = 'cancelled', updated_at = datetime('now') WHERE id = ?`).run(id);
+  logEvent(db, 'order.cancelled', `Bestellung ${order.number} storniert`, { id });
+  return getOrder(db, id);
+}
+
+function getOrderRow(db: DB, id: number): PurchaseOrder {
+  const o = db.prepare('SELECT * FROM purchase_orders WHERE id = ?').get(id) as PurchaseOrder | undefined;
+  if (!o) throw new Error(`Bestellung ${id} nicht gefunden`);
+  return o;
+}
+
+export function getOrder(db: DB, id: number): OrderDetail {
+  const order = getOrderRow(db, id);
+  const lines = db
+    .prepare('SELECT * FROM purchase_order_lines WHERE order_id = ? ORDER BY position')
+    .all(id) as PurchaseOrderLine[];
+  const receipts = db
+    .prepare('SELECT id, receipt_date, delivery_note FROM goods_receipts WHERE order_id = ? ORDER BY id')
+    .all(id) as OrderDetail['receipts'];
+  const invoices = db
+    .prepare('SELECT * FROM supplier_invoices WHERE order_id = ? ORDER BY id')
+    .all(id) as SupplierInvoice[];
+  return { ...order, supplier: getSupplier(db, order.supplier_id), lines, totals: computeTotals(lines), receipts, invoices };
+}
+
+export function listOrders(db: DB, filter: { status?: OrderStatus } = {}): OrderListItem[] {
+  const where = filter.status ? 'WHERE o.status = ?' : '';
+  const params = filter.status ? [filter.status] : [];
+  return db
+    .prepare(
+      `SELECT o.*, s.name AS supplier_name,
+         COALESCE((SELECT SUM(quantity * unit_price_net) FROM purchase_order_lines WHERE order_id = o.id), 0) AS total_net
+       FROM purchase_orders o JOIN suppliers s ON s.id = o.supplier_id
+       ${where} ORDER BY o.id DESC`,
+    )
+    .all(...params) as OrderListItem[];
+}
+
+export function computeTotals(lines: { quantity: number; unit_price_net: number; tax_rate: number }[]): OrderTotals {
+  const groups = new Map<number, number>();
+  for (const l of lines) groups.set(l.tax_rate, (groups.get(l.tax_rate) ?? 0) + l.quantity * l.unit_price_net);
+  const byTaxRate = [...groups.entries()]
+    .sort((a, b) => b[0] - a[0])
+    .map(([taxRate, rawNet]) => {
+      // Steuer auf dem gerundeten Netto – genauso wie bei der Rechnungserfassung.
+      const net = round(rawNet, 2);
+      return { taxRate, net, tax: round((net * taxRate) / 100, 2) };
+    });
+  const net = round(byTaxRate.reduce((s, g) => s + g.net, 0), 2);
+  const tax = round(byTaxRate.reduce((s, g) => s + g.tax, 0), 2);
+  return { net, tax, gross: round(net + tax, 2), byTaxRate };
+}
+
+// ---------------------------------------------------------------------------
+// Wareneingang
+// ---------------------------------------------------------------------------
+
+export interface ReceiptInput {
+  order_id: number;
+  receipt_date?: string;
+  delivery_note?: string | null;
+  lines: { order_line_id: number; quantity: number }[];
+}
+
+/**
+ * Bucht einen Wareneingang: erhöht gelieferte Mengen, erzeugt Lagerbewegungen,
+ * aktualisiert den lokalen Bestand und reiht die Bestandsänderung für SevDesk ein.
+ */
+export function receiveGoods(db: DB, input: ReceiptInput): OrderDetail {
+  const order = getOrderRow(db, input.order_id);
+  if (order.status !== 'ordered' && order.status !== 'partially_received') {
+    throw new Error('Wareneingang ist nur für ausgelöste, offene Bestellungen möglich');
+  }
+  const lines = db
+    .prepare('SELECT * FROM purchase_order_lines WHERE order_id = ?')
+    .all(order.id) as PurchaseOrderLine[];
+  const byId = new Map(lines.map((l) => [l.id, l]));
+  const entries = input.lines.filter((l) => Number(l.quantity) !== 0);
+  if (!entries.length) throw new Error('Keine Mengen erfasst');
+  for (const e of entries) {
+    const line = byId.get(e.order_line_id);
+    if (!line) throw new Error(`Position ${e.order_line_id} gehört nicht zu dieser Bestellung`);
+    if (!(Number(e.quantity) > 0)) throw new Error(`Position ${line.position}: Menge muss größer als 0 sein`);
+  }
+
+  return db.transaction(() => {
+    const receiptId = Number(
+      db
+        .prepare('INSERT INTO goods_receipts (order_id, receipt_date, delivery_note) VALUES (?, ?, ?)')
+        .run(order.id, input.receipt_date ?? isoToday(), input.delivery_note ?? null).lastInsertRowid,
+    );
+    const movementIdsByArticle = new Map<number, { delta: number; movementIds: number[] }>();
+    for (const e of entries) {
+      const line = byId.get(e.order_line_id)!;
+      const qty = Number(e.quantity);
+      db.prepare('INSERT INTO goods_receipt_lines (receipt_id, order_line_id, quantity) VALUES (?, ?, ?)').run(
+        receiptId,
+        line.id,
+        qty,
+      );
+      db.prepare('UPDATE purchase_order_lines SET received_quantity = received_quantity + ? WHERE id = ?').run(qty, line.id);
+      if (line.article_id) {
+        const article = getArticle(db, line.article_id);
+        if (!article.stock_enabled) continue;
+        const movementId = Number(
+          db
+            .prepare(
+              `INSERT INTO stock_movements (article_id, quantity, reason, reference_type, reference_id)
+               VALUES (?, ?, 'goods_receipt', 'goods_receipt', ?)`,
+            )
+            .run(line.article_id, qty, receiptId).lastInsertRowid,
+        );
+        db.prepare(`UPDATE articles SET stock = stock + ?, updated_at = datetime('now') WHERE id = ?`).run(qty, line.article_id);
+        const agg = movementIdsByArticle.get(line.article_id) ?? { delta: 0, movementIds: [] };
+        agg.delta += qty;
+        agg.movementIds.push(movementId);
+        movementIdsByArticle.set(line.article_id, agg);
+      }
+    }
+    for (const [articleId, agg] of movementIdsByArticle) {
+      enqueue(db, 'stock_delta', { articleId, delta: agg.delta, movementIds: agg.movementIds });
+    }
+
+    const updated = db
+      .prepare('SELECT quantity, received_quantity FROM purchase_order_lines WHERE order_id = ?')
+      .all(order.id) as { quantity: number; received_quantity: number }[];
+    const complete = updated.every((l) => l.received_quantity >= l.quantity);
+    const status: OrderStatus = complete ? 'received' : 'partially_received';
+    db.prepare(`UPDATE purchase_orders SET status = ?, updated_at = datetime('now') WHERE id = ?`).run(status, order.id);
+    logEvent(db, 'goods.received', `Wareneingang zu ${order.number} gebucht`, { orderId: order.id, receiptId });
+    return getOrder(db, order.id);
+  })();
+}
+
+/** Manuelle Bestandskorrektur (z. B. Inventur, Bruch). */
+export function adjustStock(db: DB, articleId: number, delta: number, reason: string): void {
+  if (!Number.isFinite(delta) || delta === 0) throw new Error('Korrekturmenge ungültig');
+  const article = getArticle(db, articleId);
+  db.transaction(() => {
+    const movementId = Number(
+      db
+        .prepare(`INSERT INTO stock_movements (article_id, quantity, reason, reference_type) VALUES (?, ?, ?, 'manual')`)
+        .run(articleId, delta, reason || 'Korrektur').lastInsertRowid,
+    );
+    db.prepare(`UPDATE articles SET stock = stock + ?, updated_at = datetime('now') WHERE id = ?`).run(delta, articleId);
+    enqueue(db, 'stock_delta', { articleId, delta, movementIds: [movementId] });
+    logEvent(db, 'stock.adjusted', `Bestand ${article.name} um ${delta} korrigiert`, { articleId, delta, reason });
+  })();
+}
+
+export function listMovements(db: DB, articleId?: number) {
+  const where = articleId ? 'WHERE m.article_id = ?' : '';
+  return db
+    .prepare(
+      `SELECT m.*, a.name AS article_name FROM stock_movements m JOIN articles a ON a.id = m.article_id
+       ${where} ORDER BY m.id DESC LIMIT 500`,
+    )
+    .all(...(articleId ? [articleId] : []));
+}
+
+// ---------------------------------------------------------------------------
+// Lieferantenrechnungen
+// ---------------------------------------------------------------------------
+
+export interface InvoiceInput {
+  order_id?: number | null;
+  supplier_id?: number;
+  invoice_number: string;
+  invoice_date: string;
+  due_date?: string | null;
+  /** Ohne Angabe werden die Beträge aus der Bestellung übernommen. */
+  positions?: { taxRate: number; net: number }[];
+  file_path?: string | null;
+}
+
+/** Erfasst eine Lieferantenrechnung und reiht die Übertragung als Beleg nach SevDesk ein. */
+export function recordSupplierInvoice(db: DB, input: InvoiceInput): SupplierInvoice {
+  const number = input.invoice_number?.trim();
+  if (!number) throw new Error('Rechnungsnummer fehlt');
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(input.invoice_date ?? '')) throw new Error('Rechnungsdatum fehlt oder ist ungültig');
+  if (input.due_date && !/^\d{4}-\d{2}-\d{2}$/.test(input.due_date)) throw new Error('Fälligkeitsdatum ist ungültig');
+
+  let supplierId = input.supplier_id;
+  let positions = input.positions;
+  if (input.order_id) {
+    const order = getOrder(db, input.order_id);
+    if (order.status === 'draft' || order.status === 'cancelled') {
+      throw new Error('Zu Entwürfen oder stornierten Bestellungen kann keine Rechnung erfasst werden');
+    }
+    supplierId = order.supplier_id;
+    if (!positions?.length) positions = order.totals.byTaxRate.map((g) => ({ taxRate: g.taxRate, net: g.net }));
+  }
+  if (!supplierId) throw new Error('Lieferant fehlt');
+  getSupplier(db, supplierId);
+  if (!positions?.length) throw new Error('Rechnungsbeträge fehlen');
+  for (const p of positions) {
+    if (!Number.isFinite(p.net) || !Number.isFinite(p.taxRate) || p.taxRate < 0) throw new Error('Rechnungsbetrag ungültig');
+  }
+
+  const dup = db
+    .prepare('SELECT id FROM supplier_invoices WHERE supplier_id = ? AND invoice_number = ?')
+    .get(supplierId, number);
+  if (dup) throw new Error(`Rechnung ${number} dieses Lieferanten ist bereits erfasst`);
+
+  const breakdown = positions.map((p) => ({
+    taxRate: p.taxRate,
+    net: round(p.net, 2),
+    tax: round((p.net * p.taxRate) / 100, 2),
+  }));
+  const sumNet = round(breakdown.reduce((s, p) => s + p.net, 0), 2);
+  const sumTax = round(breakdown.reduce((s, p) => s + p.tax, 0), 2);
+
+  return db.transaction(() => {
+    const id = Number(
+      db
+        .prepare(
+          `INSERT INTO supplier_invoices
+           (order_id, supplier_id, invoice_number, invoice_date, due_date, sum_net, sum_tax, sum_gross, tax_breakdown, file_path)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(input.order_id ?? null, supplierId, number, input.invoice_date, input.due_date ?? null, sumNet, sumTax,
+          round(sumNet + sumTax, 2), JSON.stringify(breakdown), input.file_path ?? null).lastInsertRowid,
+    );
+    enqueue(db, 'supplier_invoice', { invoiceId: id });
+    logEvent(db, 'invoice.recorded', `Lieferantenrechnung ${number} erfasst`, { id });
+    return getInvoice(db, id);
+  })();
+}
+
+export function getInvoice(db: DB, id: number): SupplierInvoice {
+  const inv = db.prepare('SELECT * FROM supplier_invoices WHERE id = ?').get(id) as SupplierInvoice | undefined;
+  if (!inv) throw new Error(`Rechnung ${id} nicht gefunden`);
+  return inv;
+}
+
+export function listInvoices(db: DB) {
+  return db
+    .prepare(
+      `SELECT i.*, s.name AS supplier_name, o.number AS order_number
+       FROM supplier_invoices i JOIN suppliers s ON s.id = i.supplier_id
+       LEFT JOIN purchase_orders o ON o.id = i.order_id ORDER BY i.id DESC`,
+    )
+    .all();
+}
+
+export function isoToday(d = new Date()): string {
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+}

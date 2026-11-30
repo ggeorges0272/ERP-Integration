@@ -1,0 +1,371 @@
+import { DB, getSetting, logEvent, setSetting } from './db';
+import { Article, getArticle, getSupplier } from './masterdata';
+import { dueEntries, markDone, markFailedAttempt, OutboxEntry } from './outbox';
+import { getInvoice } from './purchasing';
+import {
+  contactDisplayName,
+  round,
+  sameQuantity,
+  SevdeskClient,
+  SevdeskError,
+  SevdeskPart,
+  toBool,
+  toNumber,
+} from './sevdesk/client';
+import { readFileSync } from 'node:fs';
+import { basename } from 'node:path';
+import { randomUUID } from 'node:crypto';
+
+/**
+ * Klärt eine Rechnung mit unklarem Übertragungsstatus.
+ * existsInSevdesk = true: Beleg ist vorhanden → als übertragen markieren.
+ * existsInSevdesk = false: Beleg fehlt → erneut senden.
+ */
+export function resolveUnclearInvoice(db: DB, invoiceId: number, existsInSevdesk: boolean): void {
+  const inv = getInvoice(db, invoiceId);
+  if (inv.status !== 'unclear') throw new Error('Diese Rechnung hat keinen unklaren Status');
+  const entry = db
+    .prepare(`SELECT * FROM sync_outbox WHERE type = 'supplier_invoice' AND json_extract(payload, '$.invoiceId') = ? ORDER BY id DESC`)
+    .get(invoiceId) as OutboxEntry | undefined;
+  db.transaction(() => {
+    if (existsInSevdesk) {
+      db.prepare(`UPDATE supplier_invoices SET status = 'transferred', sevdesk_voucher_id = 'manuell', error = NULL WHERE id = ?`).run(invoiceId);
+      if (entry) markDone(db, entry.id);
+      logEvent(db, 'invoice.resolved', `Beleg ${inv.invoice_number} als in SevDesk vorhanden bestätigt`, { invoiceId });
+    } else {
+      db.prepare(`UPDATE supplier_invoices SET status = 'pending', error = NULL WHERE id = ?`).run(invoiceId);
+      if (entry) {
+        const { inflight: _drop, ...rest } = JSON.parse(entry.payload);
+        db.prepare(
+          `UPDATE sync_outbox SET payload = ?, status = 'pending', attempts = 0, last_error = NULL, next_attempt_at = datetime('now') WHERE id = ?`,
+        ).run(JSON.stringify(rest), entry.id);
+      }
+      logEvent(db, 'invoice.resolved', `Beleg ${inv.invoice_number} wird erneut gesendet`, { invoiceId });
+    }
+  })();
+}
+
+// --- Abgleich unbestätigter Anlagen ------------------------------------------
+
+/** Setzt den Write-Ahead-Marker und liefert die eindeutige Referenz der Anlage. */
+function markInflight(db: DB, entry: OutboxEntry, payload: Record<string, unknown>): string {
+  const ref = (payload.ref as string | undefined) ?? `ERP-REF-${randomUUID()}`;
+  db.prepare('UPDATE sync_outbox SET payload = ? WHERE id = ?').run(JSON.stringify({ ...payload, inflight: true, ref }), entry.id);
+  return ref;
+}
+
+/** Ist dieser SevDesk-Datensatz noch keinem lokalen Datensatz zugeordnet? */
+function isUnlinkedMatch(db: DB, table: 'suppliers' | 'articles', sevdeskId: string): boolean {
+  return !db.prepare(`SELECT 1 FROM ${table} WHERE sevdesk_id = ?`).get(String(sevdeskId));
+}
+
+function linkSupplier(db: DB, localId: number, sevdeskId: string): void {
+  db.prepare('UPDATE suppliers SET sevdesk_id = ? WHERE id = ?').run(sevdeskId, localId);
+}
+
+function linkArticle(db: DB, localId: number, part: SevdeskPart, partNumber: string): void {
+  db.prepare(
+    'UPDATE articles SET sevdesk_id = ?, unit_id = ?, category_id = ?, sev_client_id = ?, part_number = COALESCE(part_number, ?) WHERE id = ?',
+  ).run(
+    String(part.id),
+    part.unity?.id ? String(part.unity.id) : null,
+    part.category?.id ? String(part.category.id) : null,
+    part.sevClient?.id ? String(part.sevClient.id) : null,
+    part.partNumber ?? partNumber,
+    localId,
+  );
+}
+
+/**
+ * Findet beim Pull die unbestätigte Anlage (inflight), zu der ein SevDesk-Datensatz anhand
+ * seiner eindeutigen Referenz gehört. So entsteht kein lokales Duplikat, wenn der Pull vor
+ * dem Wiederholungsversuch läuft. Ohne passende Referenz wird nichts zugeordnet.
+ */
+function findInflightCreate(
+  db: DB,
+  type: 'create_supplier' | 'create_article',
+  ref: string | null | undefined,
+): { entryId: number; localId: number } | undefined {
+  if (!ref || !ref.startsWith('ERP-REF-')) return undefined;
+  const row = db
+    .prepare(`SELECT id, payload FROM sync_outbox WHERE type = ? AND status != 'done' AND json_extract(payload, '$.ref') = ?`)
+    .get(type, ref) as { id: number; payload: string } | undefined;
+  if (!row) return undefined;
+  const p = JSON.parse(row.payload);
+  const localId: number = type === 'create_supplier' ? p.supplierId : p.articleId;
+  const table = type === 'create_supplier' ? 'suppliers' : 'articles';
+  const local = db.prepare(`SELECT sevdesk_id FROM ${table} WHERE id = ?`).get(localId) as { sevdesk_id: string | null } | undefined;
+  if (!local || local.sevdesk_id) return undefined;
+  return { entryId: row.id, localId };
+}
+
+export interface PullResult {
+  suppliers: { created: number; updated: number };
+  articles: { created: number; updated: number };
+}
+
+export interface PushResult {
+  processed: number;
+  failed: number;
+  deferred: number;
+}
+
+/** Ein Auftrag kann noch nicht ausgeführt werden, weil ein anderer zuerst laufen muss. */
+class DeferError extends Error {}
+
+/**
+ * Ob SevDesk einen Beleg angelegt hat, ist unklar (Antwort verloren, Absturz). Ein erneutes
+ * Senden könnte einen doppelten Beleg erzeugen; deshalb muss der Nutzer es klären
+ * (siehe resolveUnclearInvoice).
+ */
+export class AmbiguousVoucherError extends Error {}
+
+/** Holt Lieferanten und Artikel aus SevDesk und gleicht die lokale Datenbank ab. */
+export async function pullFromSevdesk(db: DB, client: SevdeskClient): Promise<PullResult> {
+  const [contacts, parts] = await Promise.all([client.listSuppliers(), client.listParts()]);
+  const result: PullResult = { suppliers: { created: 0, updated: 0 }, articles: { created: 0, updated: 0 } };
+
+  db.transaction(() => {
+    const findSupplier = db.prepare('SELECT id FROM suppliers WHERE sevdesk_id = ?');
+    for (const c of contacts) {
+      const name = contactDisplayName(c);
+      const existing = findSupplier.get(String(c.id)) as { id: number } | undefined;
+      if (existing) {
+        // customer_number ist lokal „unsere Kundennr. beim Lieferanten“ und wird nicht überschrieben.
+        db.prepare(`UPDATE suppliers SET name = ?, updated_at = datetime('now') WHERE id = ?`).run(name, existing.id);
+        result.suppliers.updated++;
+      } else {
+        const pending = findInflightCreate(db, 'create_supplier', c.description);
+        if (pending) {
+          linkSupplier(db, pending.localId, String(c.id));
+          markDone(db, pending.entryId);
+          result.suppliers.updated++;
+          continue;
+        }
+        db.prepare('INSERT INTO suppliers (sevdesk_id, name) VALUES (?, ?)').run(String(c.id), name);
+        result.suppliers.created++;
+      }
+    }
+
+    const findArticle = db.prepare('SELECT id FROM articles WHERE sevdesk_id = ?');
+    const pendingDelta = db.prepare(
+      'SELECT COALESCE(SUM(quantity), 0) AS d FROM stock_movements WHERE article_id = ? AND synced = 0',
+    );
+    for (const p of parts) {
+      const sevStock = toNumber(p.stock);
+      const fields = {
+        name: p.name,
+        part_number: p.partNumber ?? null,
+        unit_id: p.unity?.id ? String(p.unity.id) : null,
+        category_id: p.category?.id ? String(p.category.id) : null,
+        sev_client_id: p.sevClient?.id ? String(p.sevClient.id) : null,
+        purchase_price: toNumber(p.pricePurchase),
+        sale_price_net: p.priceNet == null ? null : toNumber(p.priceNet),
+        tax_rate: p.taxRate == null ? 19 : toNumber(p.taxRate),
+        stock_enabled: p.stockEnabled == null ? 1 : toBool(p.stockEnabled) ? 1 : 0,
+      };
+      const existing = findArticle.get(String(p.id)) as { id: number } | undefined;
+      if (existing) {
+        // SevDesk-Bestand + eigene, noch nicht übertragene Bewegungen.
+        const { d } = pendingDelta.get(existing.id) as { d: number };
+        db.prepare(
+          `UPDATE articles SET name = @name, part_number = @part_number, unit_id = @unit_id, category_id = @category_id,
+             sev_client_id = @sev_client_id, purchase_price = @purchase_price, sale_price_net = @sale_price_net,
+             tax_rate = @tax_rate, stock_enabled = @stock_enabled, stock = @stock, updated_at = datetime('now')
+           WHERE id = @id`,
+        ).run({ ...fields, stock: round(sevStock + d, 4), id: existing.id });
+        result.articles.updated++;
+      } else {
+        const pending = findInflightCreate(db, 'create_article', p.internalComment);
+        if (pending) {
+          // Bestand nicht übernehmen: lokale Bewegungen folgen als eigene Deltas.
+          linkArticle(db, pending.localId, p, p.partNumber ?? `ERP-${pending.localId}`);
+          markDone(db, pending.entryId);
+          result.articles.updated++;
+          continue;
+        }
+        db.prepare(
+          `INSERT INTO articles (sevdesk_id, name, part_number, unit_id, category_id, sev_client_id, purchase_price,
+             sale_price_net, tax_rate, stock_enabled, stock)
+           VALUES (@sevdesk_id, @name, @part_number, @unit_id, @category_id, @sev_client_id, @purchase_price,
+             @sale_price_net, @tax_rate, @stock_enabled, @stock)`,
+        ).run({ ...fields, sevdesk_id: String(p.id), stock: sevStock });
+        result.articles.created++;
+      }
+    }
+    setSetting(db, 'last_pull_at', new Date().toISOString());
+    logEvent(db, 'sync.pull', 'Abgleich mit SevDesk', result);
+  })();
+  return result;
+}
+
+/** Arbeitet die fälligen Aufträge der Outbox der Reihe nach ab. */
+export async function pushToSevdesk(db: DB, client: SevdeskClient, now = new Date()): Promise<PushResult> {
+  const result: PushResult = { processed: 0, failed: 0, deferred: 0 };
+  let bookkeepingVersion: '1.0' | '2.0' | undefined;
+  const version = async () => (bookkeepingVersion ??= await client.getBookkeepingVersion());
+
+  for (const entry of dueEntries(db, now)) {
+    try {
+      await processEntry(db, client, entry, version);
+      markDone(db, entry.id);
+      result.processed++;
+    } catch (err) {
+      if (err instanceof AmbiguousVoucherError) {
+        markFailedAttempt(db, entry.id, err.message, false, now);
+        const { invoiceId } = JSON.parse(entry.payload);
+        db.prepare(`UPDATE supplier_invoices SET status = 'unclear', error = ? WHERE id = ?`).run(err.message, invoiceId);
+        result.failed++;
+        continue;
+      }
+      if (err instanceof DeferError) {
+        markFailedAttempt(db, entry.id, err.message, true, now);
+        result.deferred++;
+        continue;
+      }
+      const retryable = err instanceof SevdeskError ? err.retryable : false;
+      markFailedAttempt(db, entry.id, (err as Error).message, retryable, now);
+      if (entry.type === 'supplier_invoice') {
+        const { invoiceId } = JSON.parse(entry.payload);
+        db.prepare(`UPDATE supplier_invoices SET status = ?, error = ? WHERE id = ?`).run(
+          retryable ? 'pending' : 'failed',
+          (err as Error).message,
+          invoiceId,
+        );
+      }
+      result.failed++;
+    }
+  }
+  if (result.processed || result.failed) logEvent(db, 'sync.push', 'Übertragung an SevDesk', result);
+  return result;
+}
+
+async function processEntry(
+  db: DB,
+  client: SevdeskClient,
+  entry: OutboxEntry,
+  version: () => Promise<'1.0' | '2.0'>,
+): Promise<void> {
+  const payload = JSON.parse(entry.payload);
+  switch (entry.type) {
+    case 'create_supplier': {
+      const s = getSupplier(db, payload.supplierId);
+      if (s.sevdesk_id) return;
+      // Ein früherer Versuch hat evtl. angelegt, aber keine Antwort erhalten → erst anhand der
+      // eindeutigen Referenz suchen (nicht anhand des Namens, der mehrdeutig sein kann).
+      if (payload.inflight && payload.ref) {
+        const existing = (await client.listSuppliers()).find((c) => c.description === payload.ref && isUnlinkedMatch(db, 'suppliers', c.id));
+        if (existing) return linkSupplier(db, s.id, String(existing.id));
+      }
+      const ref = markInflight(db, entry, payload);
+      const created = await client.createSupplier({ name: s.name, ref });
+      linkSupplier(db, s.id, String(created.id));
+      return;
+    }
+    case 'create_article': {
+      const a = getArticle(db, payload.articleId);
+      if (a.sevdesk_id) return;
+      const partNumber = a.part_number || `ERP-${a.id}`;
+      if (payload.inflight && payload.ref) {
+        const existing = (await client.listParts()).find((p) => p.internalComment === payload.ref && isUnlinkedMatch(db, 'articles', p.id));
+        if (existing) return linkArticle(db, a.id, existing, partNumber);
+      }
+      const ref = markInflight(db, entry, payload);
+      // Bestand startet in SevDesk bei 0; Bewegungen folgen als eigene Aufträge.
+      const created = await client.createPart({
+        name: a.name,
+        partNumber,
+        stock: 0,
+        taxRate: a.tax_rate,
+        pricePurchase: a.purchase_price,
+        priceNet: a.sale_price_net ?? undefined,
+        ref,
+      });
+      linkArticle(db, a.id, created, partNumber);
+      return;
+    }
+    case 'stock_delta': {
+      const a: Article = getArticle(db, payload.articleId);
+      if (!a.sevdesk_id) throw new DeferError(`Artikel „${a.name}“ ist noch nicht in SevDesk angelegt`);
+      const current = toNumber((await client.getPart(a.sevdesk_id)).stock);
+      // Ein früherer Versuch hat evtl. geschrieben, aber keine Antwort erhalten (oder die App
+      // wurde danach beendet). Steht SevDesk schon auf dem damals berechneten Zielwert, gilt
+      // das Delta als übertragen und wird nicht ein zweites Mal addiert.
+      const inflight: { from: number; to: number } | undefined = payload.inflight;
+      if (!inflight || !sameQuantity(current, inflight.to)) {
+        const target = round(current + payload.delta, 4);
+        // Zielwert vor dem Schreiben festhalten (Write-Ahead), damit ein Wiederholungsversuch
+        // einen bereits ausgeführten Schreibvorgang erkennt.
+        db.prepare('UPDATE sync_outbox SET payload = ? WHERE id = ?').run(
+          JSON.stringify({ ...payload, inflight: { from: current, to: target } }),
+          entry.id,
+        );
+        await client.setPartStockIfUnchanged(a.sevdesk_id, current, target);
+      }
+      const ids: number[] = payload.movementIds ?? [];
+      if (ids.length) {
+        db.prepare(`UPDATE stock_movements SET synced = 1 WHERE id IN (${ids.map(() => '?').join(',')})`).run(...ids);
+      }
+      return;
+    }
+    case 'supplier_invoice': {
+      const inv = getInvoice(db, payload.invoiceId);
+      if (inv.sevdesk_voucher_id) return;
+      if (payload.inflight) {
+        throw new AmbiguousVoucherError(
+          `Unklar, ob Beleg ${inv.invoice_number} in SevDesk angelegt wurde. Bitte in SevDesk prüfen und hier bestätigen.`,
+        );
+      }
+      const supplier = getSupplier(db, inv.supplier_id);
+      if (!supplier.sevdesk_id) throw new DeferError(`Lieferant „${supplier.name}“ ist noch nicht in SevDesk angelegt`);
+      const accountId = getSetting(db, 'voucher_account_id');
+      if (!accountId) {
+        throw new Error('Kein Buchungskonto für Lieferantenrechnungen in den Einstellungen hinterlegt');
+      }
+      let filename: string | undefined;
+      if (inv.file_path) {
+        const data = readFileSync(inv.file_path);
+        filename = await client.uploadVoucherFile(basename(inv.file_path), new Uint8Array(data));
+      }
+      const breakdown: { taxRate: number; net: number }[] = JSON.parse(inv.tax_breakdown);
+      // Vor dem Write-Ahead-Marker ermitteln: ein Fehler hier ist eindeutig wiederholbar.
+      const bookkeepingVersion = await version();
+      // Write-Ahead: ab hier ist ein Ergebnis ohne Antwort mehrdeutig.
+      const setPayload = db.prepare('UPDATE sync_outbox SET payload = ? WHERE id = ?');
+      setPayload.run(JSON.stringify({ ...payload, inflight: true }), entry.id);
+      let voucherId: string;
+      try {
+        voucherId = await client.createExpenseVoucher({
+        supplierId: supplier.sevdesk_id,
+        supplierName: supplier.name,
+        invoiceNumber: inv.invoice_number,
+        invoiceDate: inv.invoice_date,
+        dueDate: inv.due_date ?? undefined,
+        positions: breakdown.map((b) => ({ taxRate: b.taxRate, sumNet: b.net, comment: `Rechnung ${inv.invoice_number}` })),
+        accountId,
+        taxRuleId: getSetting(db, 'voucher_tax_rule_id') || undefined,
+        bookkeepingVersion,
+        filename,
+      });
+      } catch (err) {
+        // Eine eindeutige Ablehnung (4xx) heißt: nichts angelegt → normal wiederholbar.
+        const definite = err instanceof SevdeskError && err.status >= 400 && err.status < 500;
+        if (!definite) {
+          throw new AmbiguousVoucherError(
+            `Keine eindeutige Antwort von SevDesk zu Beleg ${inv.invoice_number} (${(err as Error).message}). ` +
+              'Bitte in SevDesk prüfen, ob der Beleg existiert, und hier bestätigen.',
+          );
+        }
+        setPayload.run(JSON.stringify(payload), entry.id);
+        throw err;
+      }
+      db.prepare(`UPDATE supplier_invoices SET sevdesk_voucher_id = ?, status = 'transferred', error = NULL WHERE id = ?`).run(
+        voucherId,
+        inv.id,
+      );
+      return;
+    }
+    default:
+      throw new Error(`Unbekannter Auftragstyp ${(entry as OutboxEntry).type}`);
+  }
+}

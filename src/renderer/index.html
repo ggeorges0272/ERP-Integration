@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="de">
+<head>
+  <meta charset="utf-8" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:" />
+  <title>SevDesk ERP</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <aside class="sidebar">
+    <div class="brand">SevDesk&nbsp;ERP</div>
+    <nav id="nav"></nav>
+    <div class="sidebar-foot">
+      <div id="sync-status" class="muted small"></div>
+      <button id="sync-btn" class="secondary small-btn">Jetzt synchronisieren</button>
+      <div id="license-status" class="muted small"></div>
+    </div>
+  </aside>
+  <main id="main"></main>
+  <div id="toast" class="toast hidden"></div>
+  <script src="app.js" defer></script>
+</body>
+</html>
