@@ -499,7 +499,7 @@ async function contactsView(params?: { category?: string }) {
       (!q || [c.name, c.customer_number, c.city, c.email].some((v) => (v ?? '').toLowerCase().includes(q))));
     tbody.replaceChildren(...rows.map((c) => h('tr', {},
       h('td', {}, c.customer_number ?? ''),
-      h('td', {}, h('div', {}, c.name), h('div', { class: 'muted' },
+      h('td', {}, h('div', {}, c.name, c.sevdesk_id ? '' : h('span', {}, ' ', badge('pending'))), h('div', { class: 'muted' },
         c.is_person ? (c.parent_name ? `Ansprechpartner bei ${c.parent_name}` : 'Person') : 'Organisation')),
       h('td', {}, c.category_name ?? ''),
       h('td', {}, [c.street, [c.zip, c.city].filter(Boolean).join(' '), c.country].filter(Boolean).join(', ')),
@@ -532,12 +532,10 @@ async function contactsView(params?: { category?: string }) {
       const input = { ...f, name: f.kind === 'org' ? f.name : '', surename: f.kind === 'person' ? f.surename : '',
         familyname: f.kind === 'person' ? f.familyname : '' };
       save.setAttribute('disabled', '');
-      const r = await run(() => api.call<{ warnings: string[] }>('createContact', input));
+      const r = await run(() => api.call('createContact', input), 'Kontakt angelegt, wird an SevDesk übertragen');
       save.removeAttribute('disabled');
-      if (!r) return;
-      toast(r.warnings.length ? `Kontakt angelegt, aber nicht alles übernommen: ${r.warnings.join('; ')}` : 'Kontakt in SevDesk angelegt', r.warnings.length > 0);
-      go('contacts', { category: f.categoryId });
-    } }, 'In SevDesk anlegen');
+      if (r) go('contacts', { category: f.categoryId });
+    } }, 'Anlegen');
     newBox.replaceChildren(form, h('div', { class: 'toolbar' }, save,
       h('button', { class: 'secondary', onclick: () => newBox.classList.add('hidden') }, 'Abbrechen')));
     newBox.classList.remove('hidden');
@@ -546,7 +544,7 @@ async function contactsView(params?: { category?: string }) {
   render();
   return h('div', {},
     h('h1', {}, 'Kontakte'),
-    h('p', { class: 'muted' }, 'Alle Kontakte aus SevDesk. Neue Kontakte werden direkt in SevDesk angelegt. Bearbeitet werden sie in SevDesk; die App übernimmt Änderungen beim nächsten Sync.'),
+    h('p', { class: 'muted' }, 'Alle Kontakte aus SevDesk. Neue Kontakte werden sofort an SevDesk übertragen (ohne Verbindung beim nächsten Sync). Bearbeitet werden sie in SevDesk; die App übernimmt Änderungen beim nächsten Sync.'),
     tabs,
     h('div', { class: 'toolbar' }, h('button', { onclick: openNew }, '+ Neuer Kontakt'), ' ', search, ' ', count),
     newBox,
@@ -559,7 +557,7 @@ async function contactsView(params?: { category?: string }) {
 // ---------------------------------------------------------------------------
 
 const OUTBOX_LABEL: Record<string, string> = {
-  create_supplier: 'Lieferant anlegen', create_article: 'Artikel anlegen', stock_delta: 'Bestand ändern', supplier_invoice: 'Beleg übertragen',
+  create_supplier: 'Lieferant anlegen', create_contact: 'Kontakt anlegen', create_article: 'Artikel anlegen', stock_delta: 'Bestand ändern', supplier_invoice: 'Beleg übertragen',
 };
 
 async function syncView() {

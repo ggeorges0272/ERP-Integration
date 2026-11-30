@@ -5,7 +5,7 @@ import { outboxSummary, retryFailed } from './outbox';
 import {
   contactCategories,
   countries,
-  createContactInSevdesk,
+  createContact,
   NewContactInput,
   pullFromSevdesk,
   pushToSevdesk,
@@ -105,7 +105,13 @@ export class ErpService {
   listContacts = () => md.listContacts(this.db);
   contactCategories = () => contactCategories(this.db);
   countries = () => countries(this.db);
-  createContact = (input: NewContactInput) => (this.requireWrite(), createContactInSevdesk(this.db, this.client(), input));
+  createContact = (input: NewContactInput) => {
+    this.requireWrite();
+    const r = createContact(this.db, input);
+    // Sofort übertragen, falls ein Token da ist; sonst beim nächsten Sync.
+    if (this.tokens.get()) void this.syncNow();
+    return r;
+  };
   createArticle = (input: md.ArticleInput) => (this.requireWrite(), md.createArticle(this.db, input));
   updateArticle = (id: number, input: md.ArticleLocalInput) =>
     md.updateArticleLocal(this.db, id, input);

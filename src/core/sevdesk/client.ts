@@ -223,7 +223,11 @@ export class SevdeskClient {
 
   /** Kontaktkategorien (Kunde, Lieferant, Partner, Interessent und eigene). */
   listContactCategories(): Promise<SevdeskCategory[]> {
-    return this.listAll<SevdeskCategory>('/Category', { objectType: 'Contact' });
+    return this.listCategories('Contact');
+  }
+
+  listCategories(objectType: string): Promise<SevdeskCategory[]> {
+    return this.listAll<SevdeskCategory>('/Category', { objectType });
   }
 
   /** Legt einen Kontakt beliebiger Kategorie an: Organisation (name) oder Person (surename/familyname). */
@@ -252,7 +256,7 @@ export class SevdeskClient {
 
   async createContactAddress(
     contactId: string,
-    a: { street?: string; zip?: string; city?: string; countryId: string },
+    a: { street?: string; zip?: string; city?: string; countryId: string; categoryId?: string },
   ): Promise<void> {
     await this.request('POST', '/ContactAddress', {
       json: {
@@ -261,6 +265,8 @@ export class SevdeskClient {
         zip: a.zip ?? '',
         city: a.city ?? '',
         country: { id: Number(a.countryId), objectName: 'StaticCountry' },
+        // Pflichtfeld laut API; gültige Werte aus /Category?objectType=ContactAddress.
+        category: a.categoryId ? { id: Number(a.categoryId), objectName: 'Category' } : null,
       },
     });
   }

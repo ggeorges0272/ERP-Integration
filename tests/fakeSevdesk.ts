@@ -34,6 +34,10 @@ export class FakeSevdesk {
     { id: '28', name: 'Interessent' },
   ];
   failCategories = false;
+  addressCategories = [
+    { id: '43', name: 'Privat' },
+    { id: '47', name: 'Rechnungsadresse' },
+  ];
   addresses: any[] = [];
   communicationWays: any[] = [];
   failDetails = false;
@@ -71,6 +75,7 @@ export class FakeSevdesk {
     if (method === 'POST' && (path === '/ContactAddress' || path === '/CommunicationWay')) {
       if (this.failDetails) return json({ error: { message: 'abgelehnt' } }, 400);
       const b = body as any;
+      if (path === '/ContactAddress' && !b.category?.id) return json({ error: { message: 'category required' } }, 400);
       const row = { ...b, id: String(this.nextId++), contact: { id: String(b.contact.id) }, country: b.country && { id: String(b.country.id) } };
       (path === '/ContactAddress' ? this.addresses : this.communicationWays).push(row);
       return json({ objects: row }, 201);
@@ -81,7 +86,8 @@ export class FakeSevdesk {
     }
     if (method === 'GET' && path === '/Category') {
       if (this.failCategories) return json({ error: { message: 'kaputt' } }, 500);
-      return page(this.categories.filter(() => u.searchParams.get('objectType') === 'Contact'));
+      const type = u.searchParams.get('objectType');
+      return page(type === 'Contact' ? this.categories : type === 'ContactAddress' ? this.addressCategories : []);
     }
     if (method === 'GET' && path === '/Contact') {
       const cat = u.searchParams.get('category[id]');

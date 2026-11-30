@@ -1,6 +1,6 @@
 import { DB } from './db';
 
-export type OutboxType = 'create_supplier' | 'create_article' | 'stock_delta' | 'supplier_invoice';
+export type OutboxType = 'create_supplier' | 'create_article' | 'create_contact' | 'stock_delta' | 'supplier_invoice';
 
 export interface OutboxEntry {
   id: number;

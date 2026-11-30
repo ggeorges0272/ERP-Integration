@@ -11,7 +11,7 @@ import {
 } from '../src/core/masterdata';
 import { createOrder, getInvoice, placeOrder, receiveGoods, recordSupplierInvoice } from '../src/core/purchasing';
 import { outboxSummary, retryFailed } from '../src/core/outbox';
-import { contactCategories, createContactInSevdesk, pullFromSevdesk, pushToSevdesk, resolveUnclearInvoice } from '../src/core/sync';
+import { contactCategories, createContact, pullFromSevdesk, pushToSevdesk, resolveUnclearInvoice } from '../src/core/sync';
 import { buildVoucherBody, SevdeskClient } from '../src/core/sevdesk/client';
 import { FakeSevdesk } from './fakeSevdesk';
 
@@ -442,41 +442,68 @@ describe('Übertragung nach SevDesk (Push)', () => {
 });
 
 describe('Kontakte anlegen', () => {
-  it('legt Organisation mit Adresse und Kommunikationswegen in SevDesk an und übernimmt sie sofort', async () => {
+  it('legt Organisation lokal an und überträgt sie samt Adresse und Kommunikationswegen', async () => {
     await pullFromSevdesk(db, client); // lädt Kategorien und Länder
     expect(contactCategories(db).map((c) => c.name)).toEqual(['Lieferant', 'Kunde', 'Partner', 'Interessent']);
-    const r = await createContactInSevdesk(db, client, {
+    createContact(db, {
       name: ' Neu Partner GmbH ', categoryId: '4', street: 'Weg 1', zip: '1010', city: 'Wien', countryId: '2',
       email: 'a@b.at', phone: '01 234', website: 'b.at', vatNumber: 'ATU123',
     });
-    expect(r.warnings).toEqual([]);
+    // sofort lokal sichtbar, noch ohne SevDesk-ID
+    expect(listContacts(db)[0]).toMatchObject({ name: 'Neu Partner GmbH', sevdesk_id: null, category_name: 'Partner', country: 'Österreich' });
+
+    expect(await pushToSevdesk(db, client)).toMatchObject({ processed: 1, failed: 0 });
     expect(fake.contacts[0]).toMatchObject({ name: 'Neu Partner GmbH', category: { id: '4' }, vatNumber: 'ATU123' });
     expect(fake.contacts[0].description).toMatch(/^ERP-REF-/);
-    expect(fake.addresses[0]).toMatchObject({ contact: { id: r.sevdeskId }, street: 'Weg 1', country: { id: '2' } });
+    expect(fake.addresses[0]).toMatchObject({ contact: { id: fake.contacts[0].id }, street: 'Weg 1', country: { id: '2' }, category: { id: 47 } });
     expect(fake.communicationWays.map((w) => [w.type, w.value])).toEqual([['EMAIL', 'a@b.at'], ['PHONE', '01 234'], ['WEB', 'b.at']]);
-    expect(listContacts(db)[0]).toMatchObject({
-      name: 'Neu Partner GmbH', category_name: 'Partner', city: 'Wien', country: 'Österreich', email: 'a@b.at', vat_number: 'ATU123',
-    });
+    expect(listContacts(db)[0].sevdesk_id).toBe(fake.contacts[0].id);
     expect(listSuppliers(db)).toEqual([]);
 
-    // Nächster Abgleich ändert nichts und markiert nichts als gelöscht
     await pullFromSevdesk(db, client);
     expect(listContacts(db)).toHaveLength(1);
     expect(listContacts(db)[0]).toMatchObject({ city: 'Wien', email: 'a@b.at', deleted_in_sevdesk: 0 });
   });
 
-  it('legt Person als Lieferant an und meldet abgelehnte Teile', async () => {
-    fake.failDetails = true;
-    const r = await createContactInSevdesk(db, client, { surename: 'Erika', familyname: 'Muster', categoryId: '2', city: 'Berlin', email: 'e@m.de' });
-    expect(r.warnings).toHaveLength(2);
-    expect(fake.contacts[0]).toMatchObject({ surename: 'Erika', familyname: 'Muster' });
-    expect(listContacts(db)[0]).toMatchObject({ name: 'Erika Muster', is_person: 1, category_name: 'Lieferant', city: null, email: null });
-    expect(listSuppliers(db)[0]).toMatchObject({ name: 'Erika Muster', sevdesk_id: r.sevdeskId });
+  it('erzeugt nach verlorener Antwort kein Duplikat (Wiederholung oder Abgleich)', async () => {
+    createContact(db, { surename: 'Erika', familyname: 'Muster', categoryId: '2', email: 'e@m.de' });
+    fake.loseCreateResponse.add('/Contact');
+    expect((await pushToSevdesk(db, client)).failed).toBe(1);
+    expect(fake.contacts).toHaveLength(1);
+    expect(listContacts(db)[0].sevdesk_id).toBeNull();
+
+    // Abgleich vor dem Wiederholungsversuch ordnet über die Referenz zu
+    await pullFromSevdesk(db, client);
+    expect(listContacts(db)).toHaveLength(1);
+    expect(listContacts(db)[0]).toMatchObject({ name: 'Erika Muster', sevdesk_id: fake.contacts[0].id, is_person: 1 });
+    expect(listSuppliers(db)).toHaveLength(1);
+    expect(listSuppliers(db)[0].sevdesk_id).toBe(fake.contacts[0].id);
+
+    await pushToSevdesk(db, client, later());
+    expect(fake.contacts).toHaveLength(1);
+    expect(fake.communicationWays.map((w) => w.value)).toEqual(['e@m.de']);
+    expect(outboxSummary(db)).toMatchObject({ pending: 0, failed: 0 });
   });
 
-  it('prüft Pflichtangaben', async () => {
-    await expect(createContactInSevdesk(db, client, { name: ' ', categoryId: '3' })).rejects.toThrow(/Firmennamen/);
-    await expect(createContactInSevdesk(db, client, { name: 'X', categoryId: '' })).rejects.toThrow(/Kategorie/);
-    expect(fake.contacts).toEqual([]);
+  it('erkennt die Anlage beim Wiederholungsversuch auch ohne Abgleich', async () => {
+    createContact(db, { name: 'Kunde X', categoryId: '3' });
+    fake.loseCreateResponse.add('/Contact');
+    await pushToSevdesk(db, client);
+    await pushToSevdesk(db, client, later());
+    expect(fake.contacts).toHaveLength(1);
+    expect(listContacts(db)[0].sevdesk_id).toBe(fake.contacts[0].id);
+  });
+
+  it('übernimmt den Kontakt, auch wenn SevDesk Adresse oder E-Mail ablehnt', async () => {
+    fake.failDetails = true;
+    createContact(db, { name: 'Y GmbH', categoryId: '3', city: 'Berlin', email: 'y@y.de' });
+    expect((await pushToSevdesk(db, client)).failed).toBe(0);
+    expect(listContacts(db)[0].sevdesk_id).toBe(fake.contacts[0].id);
+  });
+
+  it('prüft Pflichtangaben', () => {
+    expect(() => createContact(db, { name: ' ', categoryId: '3' })).toThrow(/Firmennamen/);
+    expect(() => createContact(db, { name: 'X', categoryId: '' })).toThrow(/Kategorie/);
+    expect(listContacts(db)).toEqual([]);
   });
 });
