@@ -44,6 +44,7 @@ const STATUS: Record<string, string> = {
   cancelled: 'Storniert', pending: 'Wartet', unclear: 'Unklar – bitte prüfen', transferred: 'In SevDesk', failed: 'Fehler', done: 'Erledigt',
 };
 const badge = (s: string) => h('span', { class: `badge ${s}` }, STATUS[s] ?? s);
+const deletedHint = (x: { deleted_in_sevdesk?: number }) => (x.deleted_in_sevdesk ? ' (in SevDesk gelöscht)' : '');
 
 let toastTimer: number | undefined;
 function toast(msg: string, isError = false) {
@@ -191,18 +192,20 @@ async function ordersView() {
 
 async function orderDetailView(id: number | null) {
   const [suppliers, articles] = await Promise.all([api.call<any[]>('listSuppliers'), api.call<any[]>('listArticles')]);
+  // In SevDesk Gelöschtes nur zeigen, wenn es schon in dieser Bestellung steht.
   const order = id ? await api.call('getOrder', id) : null;
   if (!order || order.status === 'draft') return orderEditor(order, suppliers, articles);
   return orderReadonly(order);
 }
 
 function orderEditor(order: any | null, suppliers: any[], articles: any[]) {
-  if (!suppliers.length) {
+  if (!suppliers.some((s) => !s.deleted_in_sevdesk)) {
     return h('div', {}, h('h1', {}, 'Neue Bestellung'),
       h('p', {}, 'Es gibt noch keine Lieferanten. Synchronisiere mit SevDesk oder lege einen Lieferanten an.'),
       h('button', { onclick: () => go('suppliers') }, 'Zu den Lieferanten'));
   }
-  const supplier = h('select', { name: 'supplier_id' }, suppliers.map((s) => h('option', { value: s.id, selected: order?.supplier_id === s.id }, s.name)));
+  const supplier = h('select', { name: 'supplier_id' }, suppliers.filter((s) => !s.deleted_in_sevdesk || order?.supplier_id === s.id)
+    .map((s) => h('option', { value: s.id, selected: order?.supplier_id === s.id }, s.name + deletedHint(s))));
   const expected = h('input', { type: 'date', name: 'expected_date', value: order?.expected_date ?? '' });
   const notes = h('textarea', { name: 'notes' }, order?.notes ?? '');
   const tbody = h('tbody', {});
@@ -230,8 +233,8 @@ function orderEditor(order: any | null, suppliers: any[], articles: any[]) {
 
   const addLine = (l: any = {}) => {
     const art = h('select', { 'data-f': 'article' }, h('option', { value: '' }, '– freie Position –'),
-      articles.filter((a) => a.is_stock_item || l.article_id === a.id)
-        .map((a) => h('option', { value: a.id, selected: l.article_id === a.id }, `${a.part_number ? a.part_number + ' · ' : ''}${a.name}`)));
+      articles.filter((a) => (a.is_stock_item && !a.deleted_in_sevdesk) || l.article_id === a.id)
+        .map((a) => h('option', { value: a.id, selected: l.article_id === a.id }, `${a.part_number ? a.part_number + ' · ' : ''}${a.name}${deletedHint(a)}`)));
     const desc = h('input', { 'data-f': 'desc', value: l.description ?? '' });
     const qty = h('input', { 'data-f': 'qty', type: 'number', min: '0', step: 'any', value: l.quantity ?? 1 });
     const price = h('input', { 'data-f': 'price', type: 'number', min: '0', step: '0.01', value: l.unit_price_net ?? 0 });
@@ -363,7 +366,8 @@ function orderReadonly(o: any) {
 // ---------------------------------------------------------------------------
 
 async function invoicesView() {
-  const [list, suppliers] = await Promise.all([api.call<any[]>('listInvoices'), api.call<any[]>('listSuppliers')]);
+  const [list, allSuppliers] = await Promise.all([api.call<any[]>('listInvoices'), api.call<any[]>('listSuppliers')]);
+  const suppliers = allSuppliers.filter((s) => !s.deleted_in_sevdesk);
   const form = h('div', { class: 'card form' },
     field('Lieferant', h('select', { name: 'supplier_id' }, suppliers.map((s) => h('option', { value: s.id }, s.name)))),
     field('Rechnungsnummer', h('input', { name: 'invoice_number' })),
@@ -399,7 +403,7 @@ async function invoicesView() {
 // ---------------------------------------------------------------------------
 
 async function articlesView() {
-  const articles = await api.call<any[]>('listArticles');
+  const articles = (await api.call<any[]>('listArticles')).filter((a) => !a.deleted_in_sevdesk);
   const form = h('div', { class: 'card form' },
     field('Bezeichnung', h('input', { name: 'name' })), field('Artikelnummer', h('input', { name: 'part_number' })),
     field('EK netto', h('input', { name: 'purchase_price', type: 'number', step: '0.01' })),
@@ -473,7 +477,7 @@ function otherArticlesTable(articles: any[]) {
 // ---------------------------------------------------------------------------
 
 async function suppliersView() {
-  const list = await api.call<any[]>('listSuppliers');
+  const list = (await api.call<any[]>('listSuppliers')).filter((s) => !s.deleted_in_sevdesk);
   const form = h('div', { class: 'card form' },
     field('Name', h('input', { name: 'name' })), field('Kundennr. beim Lieferanten', h('input', { name: 'customer_number' })),
     field('E-Mail für Bestellungen', h('input', { name: 'email', type: 'email' })), field('Straße', h('input', { name: 'street' })),

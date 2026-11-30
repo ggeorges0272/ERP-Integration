@@ -11,6 +11,8 @@ export interface Supplier {
   zip: string | null;
   city: string | null;
   country: string | null;
+  /** 1 = in SevDesk gelöscht oder kein Lieferant mehr. */
+  deleted_in_sevdesk: number;
 }
 
 export interface Article {
@@ -28,6 +30,8 @@ export interface Article {
   stock_enabled: number;
   /** Lokal: 0 = kein Lagerartikel (z. B. Dienstleistung), taucht nicht in Lager und Bestellungen auf. */
   is_stock_item: number;
+  /** 1 = in SevDesk gelöscht; bleibt für alte Bestellungen erhalten, wird aber ausgeblendet. */
+  deleted_in_sevdesk: number;
   min_stock: number | null;
 }
 
@@ -132,7 +136,7 @@ export function updateArticleLocal(db: DB, id: number, input: ArticleLocalInput)
 /** Artikel unter Mindestbestand – Grundlage für Bestellvorschläge. */
 export function articlesBelowMinStock(db: DB): Article[] {
   return db
-    .prepare(`SELECT * FROM articles WHERE is_stock_item = 1 AND stock_enabled = 1
+    .prepare(`SELECT * FROM articles WHERE is_stock_item = 1 AND stock_enabled = 1 AND deleted_in_sevdesk = 0
          AND min_stock IS NOT NULL AND stock < min_stock ORDER BY name`)
     .all() as Article[];
 }

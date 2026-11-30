@@ -141,6 +141,11 @@ const MIGRATIONS: string[] = [
   `
   ALTER TABLE articles ADD COLUMN is_stock_item INTEGER NOT NULL DEFAULT 1;
   `,
+  // 3: in SevDesk gelöschte Stammdaten. Bleiben lokal für alte Bestellungen erhalten, werden aber ausgeblendet.
+  `
+  ALTER TABLE suppliers ADD COLUMN deleted_in_sevdesk INTEGER NOT NULL DEFAULT 0;
+  ALTER TABLE articles ADD COLUMN deleted_in_sevdesk INTEGER NOT NULL DEFAULT 0;
+  `,
 ];
 
 export function openDatabase(file: string): DB {

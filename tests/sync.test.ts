@@ -26,14 +26,14 @@ describe('Abgleich aus SevDesk (Pull)', () => {
     fake.addPart({ id: '50', name: 'Schraube', partNumber: 'S-1', stock: '100', pricePurchase: '0.10' });
 
     const r = await pullFromSevdesk(db, client);
-    expect(r).toEqual({ suppliers: { created: 1, updated: 0 }, articles: { created: 1, updated: 0 } });
+    expect(r).toEqual({ suppliers: { created: 1, updated: 0, removed: 0 }, articles: { created: 1, updated: 0, removed: 0 } });
     expect(listSuppliers(db)[0].customer_number).toBeNull(); // SevDesk-Kundennr. ≠ unsere Kundennr. beim Lieferanten
     expect(listSuppliers(db).map((s) => s.name)).toEqual(['Lieferant A']);
     expect(listArticles(db)[0]).toMatchObject({ sevdesk_id: '50', stock: 100, purchase_price: 0.1, sev_client_id: '42' });
 
     fake.parts[0].name = 'Schraube M4';
     const r2 = await pullFromSevdesk(db, client);
-    expect(r2.articles).toEqual({ created: 0, updated: 1 });
+    expect(r2.articles).toEqual({ created: 0, updated: 1, removed: 0 });
     expect(listArticles(db)[0].name).toBe('Schraube M4');
   });
 
@@ -55,6 +55,41 @@ describe('Abgleich aus SevDesk (Pull)', () => {
     fake.parts[0].stock = '95'; // in SevDesk wurden inzwischen 5 Stück verkauft
     await pullFromSevdesk(db, client);
     expect(getArticle(db, a.id).stock).toBe(115);
+  });
+
+  it('blendet in SevDesk gelöschte Lieferanten und Artikel aus und holt sie bei Wiederherstellung zurück', async () => {
+    fake.contacts.push({ id: '1', name: 'Lieferant A', category: { id: '2' } });
+    fake.addPart({ id: '50', name: 'Testschraube', stock: '0' });
+    fake.addPart({ id: '51', name: 'Brett', stock: '0' });
+    await pullFromSevdesk(db, client);
+    const lokal = createArticle(db, { name: 'Noch nicht übertragen' });
+
+    const geloescht = fake.parts.splice(0, 1);
+    const kontakte = fake.contacts.splice(0, 1);
+    const r = await pullFromSevdesk(db, client);
+    expect(r.articles.removed).toBe(1);
+    expect(r.suppliers.removed).toBe(1);
+    const byName = (n: string) => listArticles(db).find((a) => a.name === n)!;
+    expect(byName('Testschraube').deleted_in_sevdesk).toBe(1);
+    expect(byName('Brett').deleted_in_sevdesk).toBe(0);
+    expect(getArticle(db, lokal.id).deleted_in_sevdesk).toBe(0); // ohne SevDesk-ID nie als gelöscht markieren
+    expect(listSuppliers(db)[0].deleted_in_sevdesk).toBe(1);
+
+    expect((await pullFromSevdesk(db, client)).articles.removed).toBe(0); // nicht erneut zählen
+
+    fake.parts.push(...geloescht);
+    fake.contacts.push(...kontakte);
+    await pullFromSevdesk(db, client);
+    expect(byName('Testschraube').deleted_in_sevdesk).toBe(0);
+    expect(listSuppliers(db)[0].deleted_in_sevdesk).toBe(0);
+  });
+
+  it('markiert nichts als gelöscht, wenn der Abruf fehlschlägt', async () => {
+    fake.addPart({ id: '50', name: 'Schraube' });
+    await pullFromSevdesk(db, client);
+    fake.failWith = 500;
+    await expect(pullFromSevdesk(db, client)).rejects.toThrow();
+    expect(listArticles(db)[0].deleted_in_sevdesk).toBe(0);
   });
 });
 

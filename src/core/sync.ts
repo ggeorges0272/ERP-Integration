@@ -100,8 +100,8 @@ function findInflightCreate(
 }
 
 export interface PullResult {
-  suppliers: { created: number; updated: number };
-  articles: { created: number; updated: number };
+  suppliers: { created: number; updated: number; removed: number };
+  articles: { created: number; updated: number; removed: number };
 }
 
 export interface PushResult {
@@ -122,8 +122,19 @@ export class AmbiguousVoucherError extends Error {}
 
 /** Holt Lieferanten und Artikel aus SevDesk und gleicht die lokale Datenbank ab. */
 export async function pullFromSevdesk(db: DB, client: SevdeskClient): Promise<PullResult> {
+  // Nur Datensätze, die schon vor dem Abruf verknüpft waren, können als gelöscht gelten.
+  const linkedBefore = (table: 'suppliers' | 'articles') =>
+    (db.prepare(`SELECT id, sevdesk_id FROM ${table} WHERE sevdesk_id IS NOT NULL AND deleted_in_sevdesk = 0`).all() as {
+      id: number;
+      sevdesk_id: string;
+    }[]);
+  const suppliersBefore = linkedBefore('suppliers');
+  const articlesBefore = linkedBefore('articles');
   const [contacts, parts] = await Promise.all([client.listSuppliers(), client.listParts()]);
-  const result: PullResult = { suppliers: { created: 0, updated: 0 }, articles: { created: 0, updated: 0 } };
+  const result: PullResult = {
+    suppliers: { created: 0, updated: 0, removed: 0 },
+    articles: { created: 0, updated: 0, removed: 0 },
+  };
 
   db.transaction(() => {
     const findSupplier = db.prepare('SELECT id FROM suppliers WHERE sevdesk_id = ?');
@@ -132,7 +143,10 @@ export async function pullFromSevdesk(db: DB, client: SevdeskClient): Promise<Pu
       const existing = findSupplier.get(String(c.id)) as { id: number } | undefined;
       if (existing) {
         // customer_number ist lokal „unsere Kundennr. beim Lieferanten“ und wird nicht überschrieben.
-        db.prepare(`UPDATE suppliers SET name = ?, updated_at = datetime('now') WHERE id = ?`).run(name, existing.id);
+        db.prepare(`UPDATE suppliers SET name = ?, deleted_in_sevdesk = 0, updated_at = datetime('now') WHERE id = ?`).run(
+          name,
+          existing.id,
+        );
         result.suppliers.updated++;
       } else {
         const pending = findInflightCreate(db, 'create_supplier', c.description);
@@ -171,7 +185,8 @@ export async function pullFromSevdesk(db: DB, client: SevdeskClient): Promise<Pu
         db.prepare(
           `UPDATE articles SET name = @name, part_number = @part_number, unit_id = @unit_id, category_id = @category_id,
              sev_client_id = @sev_client_id, purchase_price = @purchase_price, sale_price_net = @sale_price_net,
-             tax_rate = @tax_rate, stock_enabled = @stock_enabled, stock = @stock, updated_at = datetime('now')
+             tax_rate = @tax_rate, stock_enabled = @stock_enabled, stock = @stock, deleted_in_sevdesk = 0,
+             updated_at = datetime('now')
            WHERE id = @id`,
         ).run({ ...fields, stock: round(sevStock + d, 4), id: existing.id });
         result.articles.updated++;
@@ -193,6 +208,20 @@ export async function pullFromSevdesk(db: DB, client: SevdeskClient): Promise<Pu
         result.articles.created++;
       }
     }
+
+    // In SevDesk gelöscht (oder bei Kontakten: nicht mehr Kategorie „Lieferant“).
+    const markRemoved = (table: 'suppliers' | 'articles', before: { id: number; sevdesk_id: string }[], ids: Set<string>) => {
+      let n = 0;
+      for (const row of before) {
+        if (ids.has(row.sevdesk_id)) continue;
+        db.prepare(`UPDATE ${table} SET deleted_in_sevdesk = 1, updated_at = datetime('now') WHERE id = ?`).run(row.id);
+        n++;
+      }
+      return n;
+    };
+    result.suppliers.removed = markRemoved('suppliers', suppliersBefore, new Set(contacts.map((c) => String(c.id))));
+    result.articles.removed = markRemoved('articles', articlesBefore, new Set(parts.map((p) => String(p.id))));
+
     setSetting(db, 'last_pull_at', new Date().toISOString());
     logEvent(db, 'sync.pull', 'Abgleich mit SevDesk', result);
   })();
