@@ -223,9 +223,8 @@ export class SevdeskClient {
   }
 
   /** Kontaktkategorien (Kunde, Lieferant, Partner, Interessent und eigene). */
-  async listContactCategories(): Promise<SevdeskCategory[]> {
-    const res = await this.request<{ objects: SevdeskCategory[] }>('GET', '/Category', { query: { objectType: 'Contact' } });
-    return res.objects ?? [];
+  listContactCategories(): Promise<SevdeskCategory[]> {
+    return this.listAll<SevdeskCategory>('/Category', { objectType: 'Contact' });
   }
 
   /** `ref` ist eine eindeutige Referenz, an der eine unbestätigte Anlage wiedererkannt wird. */

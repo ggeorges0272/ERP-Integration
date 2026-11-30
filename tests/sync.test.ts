@@ -126,6 +126,13 @@ describe('Abgleich aus SevDesk (Pull)', () => {
     expect(listContacts(db).find((c) => c.name === 'Eigene Kat')!.category_name).toBe('Kategorie 99');
   });
 
+  it('liest Kategorienamen über mehrere Seiten', async () => {
+    for (let i = 0; i < 150; i++) fake.categories.push({ id: String(1000 + i), name: `Eigene ${i}` });
+    fake.contacts.push({ id: '1', name: 'Spät', category: { id: '1149' } });
+    await pullFromSevdesk(db, client);
+    expect(listContacts(db)[0].category_name).toBe('Eigene 149');
+  });
+
   it('übernimmt Adresse, E-Mail, Telefon, Web und Steuernummern', async () => {
     fake.contacts.push({ id: '1', name: 'Holz GmbH', category: { id: '2' }, vatNumber: 'DE123456789', taxNumber: '12/345/67890' });
     fake.contacts.push({ id: '2', name: 'Kunde AG', category: { id: '3' } });

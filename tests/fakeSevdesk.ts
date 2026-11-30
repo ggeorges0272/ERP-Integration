@@ -70,7 +70,7 @@ export class FakeSevdesk {
     if (method === 'GET' && path === '/StaticCountry') return json({ objects: [{ id: '1', name: 'Deutschland' }, { id: '2', name: 'Österreich' }] });
     if (method === 'GET' && path === '/Category') {
       if (this.failCategories) return json({ error: { message: 'kaputt' } }, 500);
-      return json({ objects: this.categories.filter((c) => u.searchParams.get('objectType') === 'Contact' && c) });
+      return page(this.categories.filter(() => u.searchParams.get('objectType') === 'Contact'));
     }
     if (method === 'GET' && path === '/Contact') {
       const cat = u.searchParams.get('category[id]');
