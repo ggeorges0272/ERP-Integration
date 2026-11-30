@@ -156,12 +156,20 @@ describe('Abgleich aus SevDesk (Pull)', () => {
     expect(listContacts(db).find((c) => c.name === 'Kunde AG')).toMatchObject({ city: 'Wien', country: 'Österreich', mobile: '0170 1' });
     expect(listSuppliers(db)[0]).toMatchObject({ street: 'Waldweg 1', zip: '12345', city: 'Berlin', country: 'Deutschland', email: 'bestellung@holz.de' });
 
+    // Ländernamen nicht abrufbar: gespeichertes Land bleibt, Rest wird aktualisiert
+    fake.failCountries = true;
+    fake.addresses[0].street = 'Waldweg 2';
+    await pullFromSevdesk(db, client);
+    expect(listContacts(db).find((c) => c.name === 'Holz GmbH')).toMatchObject({ street: 'Waldweg 2', country: 'Deutschland' });
+    expect(listSuppliers(db)[0]).toMatchObject({ street: 'Waldweg 2', country: 'Deutschland' });
+    fake.failCountries = false;
+
     // Abruf der Details scheitert: gespeicherte Werte bleiben, Abgleich läuft weiter
     fake.failDetails = true;
     fake.contacts[0].name = 'Holz GmbH & Co. KG';
     await pullFromSevdesk(db, client);
     expect(listContacts(db).find((c) => c.name === 'Holz GmbH & Co. KG')!.email).toBe('bestellung@holz.de');
-    expect(listSuppliers(db)[0].street).toBe('Waldweg 1');
+    expect(listSuppliers(db)[0].street).toBe('Waldweg 2');
   });
 
   it('markiert nichts als gelöscht, wenn der Abruf fehlschlägt', async () => {

@@ -217,9 +217,8 @@ export class SevdeskClient {
   }
 
   /** Ländernamen (SevDesk liefert in Adressen nur die ID). */
-  async listCountries(): Promise<{ id: string; name: string }[]> {
-    const res = await this.request<{ objects: { id: string; name: string }[] }>('GET', '/StaticCountry', { query: { limit: 1000 } });
-    return res.objects ?? [];
+  listCountries(): Promise<{ id: string; name: string }[]> {
+    return this.listAll<{ id: string; name: string }>('/StaticCountry');
   }
 
   /** Kontaktkategorien (Kunde, Lieferant, Partner, Interessent und eigene). */

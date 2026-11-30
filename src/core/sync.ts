@@ -439,8 +439,9 @@ function mirrorContacts(
   );
   // Nur wenn Adressen und Kommunikationswege abgerufen werden konnten; sonst bleiben die alten Werte.
   const setDetails = db.prepare(
-    `UPDATE contacts SET street = @street, zip = @zip, city = @city, country = @country, email = @email, phone = @phone,
-       mobile = @mobile, website = @website WHERE sevdesk_id = @sevdesk_id`,
+    `UPDATE contacts SET street = @street, zip = @zip, city = @city,
+       country = CASE WHEN @country_known THEN @country ELSE country END,
+       email = @email, phone = @phone, mobile = @mobile, website = @website WHERE sevdesk_id = @sevdesk_id`,
   );
   // Lieferanten: SevDesk ist führend, lokal eingetragene Werte bleiben nur, wenn SevDesk nichts hat.
   const setSupplierDetails = db.prepare(
@@ -465,7 +466,7 @@ function mirrorContacts(
     });
     if (details) {
       const d = { ...EMPTY_DETAILS, ...details.get(id), sevdesk_id: id };
-      setDetails.run(d);
+      setDetails.run({ ...d, country_known: d.countryKnown ? 1 : 0 });
       setSupplierDetails.run({ sevdesk_id: id, street: d.street, zip: d.zip, city: d.city, country: d.country, email: d.email });
     }
   }
@@ -488,10 +489,12 @@ interface ContactDetails {
   phone: string | null;
   mobile: string | null;
   website: string | null;
+  /** false, wenn die Ländernamen nicht abgerufen werden konnten – dann bleibt das gespeicherte Land. */
+  countryKnown: boolean;
 }
 
 const EMPTY_DETAILS: ContactDetails = {
-  street: null, zip: null, city: null, country: null, email: null, phone: null, mobile: null, website: null,
+  street: null, zip: null, city: null, country: null, email: null, phone: null, mobile: null, website: null, countryKnown: true,
 };
 
 /**
@@ -506,9 +509,8 @@ async function loadContactDetails(client: SevdeskClient): Promise<Map<string, Co
   } catch {
     return null;
   }
-  const countries = new Map<string, string>(
-    (await client.listCountries().catch(() => [])).map((c) => [String(c.id), c.name]),
-  );
+  const countryList = await client.listCountries().catch(() => null);
+  const countries = new Map<string, string>((countryList ?? []).map((c) => [String(c.id), c.name]));
   const out = new Map<string, ContactDetails>();
   const get = (id: string) => {
     let d = out.get(id);
@@ -525,9 +527,10 @@ async function loadContactDetails(client: SevdeskClient): Promise<Map<string, Co
     d.city = a.city || null;
     const countryId = a.country?.id != null ? String(a.country.id) : null;
     d.country = countryId ? countries.get(countryId) ?? null : null;
+    d.countryKnown = countryList !== null || !countryId;
   }
   // Je Art die als Haupt markierte, sonst die erste.
-  const field: Record<string, keyof ContactDetails> = { EMAIL: 'email', PHONE: 'phone', MOBILE: 'mobile', WEB: 'website' };
+  const field: Record<string, 'email' | 'phone' | 'mobile' | 'website'> = { EMAIL: 'email', PHONE: 'phone', MOBILE: 'mobile', WEB: 'website' };
   const sorted = [...ways].sort((x, y) => Number(toBool(y.main)) - Number(toBool(x.main)) || Number(x.id) - Number(y.id));
   for (const w of sorted) {
     const key = field[String(w.type ?? '').toUpperCase()];

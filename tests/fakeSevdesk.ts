@@ -37,6 +37,7 @@ export class FakeSevdesk {
   addresses: any[] = [];
   communicationWays: any[] = [];
   failDetails = false;
+  failCountries = false;
   private nextId = 1000;
 
   fetch: FetchLike = async (url, init) => {
@@ -67,7 +68,10 @@ export class FakeSevdesk {
       if (this.failDetails) return json({ error: { message: 'kaputt' } }, 500);
       return page(path === '/ContactAddress' ? this.addresses : this.communicationWays);
     }
-    if (method === 'GET' && path === '/StaticCountry') return json({ objects: [{ id: '1', name: 'Deutschland' }, { id: '2', name: 'Österreich' }] });
+    if (method === 'GET' && path === '/StaticCountry') {
+      if (this.failCountries) return json({ error: { message: 'kaputt' } }, 500);
+      return page([{ id: '1', name: 'Deutschland' }, { id: '2', name: 'Österreich' }]);
+    }
     if (method === 'GET' && path === '/Category') {
       if (this.failCategories) return json({ error: { message: 'kaputt' } }, 500);
       return page(this.categories.filter(() => u.searchParams.get('objectType') === 'Contact'));
