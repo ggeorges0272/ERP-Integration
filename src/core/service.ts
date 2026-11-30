@@ -163,7 +163,10 @@ export class ErpService {
       const pull = await pullFromSevdesk(this.db, client);
       this.lastResult =
         `${push.processed} übertragen, ${push.failed} Fehler · ` +
-        `${pull.suppliers.created + pull.suppliers.updated} Lieferanten, ${pull.articles.created + pull.articles.updated} Artikel abgeglichen`;
+        `${pull.suppliers.created + pull.suppliers.updated} Lieferanten, ${pull.articles.created + pull.articles.updated} Artikel abgeglichen` +
+        (pull.suppliers.removed + pull.articles.removed
+          ? `, ${pull.suppliers.removed + pull.articles.removed} in SevDesk gelöscht`
+          : '');
       this.lastError = undefined;
     } catch (err) {
       this.lastError = (err as Error).message;
