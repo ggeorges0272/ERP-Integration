@@ -137,6 +137,10 @@ const MIGRATIONS: string[] = [
   CREATE INDEX idx_movements_article ON stock_movements(article_id, synced);
   CREATE INDEX idx_lines_order ON purchase_order_lines(order_id);
   `,
+  // 2: lokale Kennzeichnung, ob ein Artikel im Lager geführt wird (Dienstleistungen nicht).
+  `
+  ALTER TABLE articles ADD COLUMN is_stock_item INTEGER NOT NULL DEFAULT 1;
+  `,
 ];
 
 export function openDatabase(file: string): DB {

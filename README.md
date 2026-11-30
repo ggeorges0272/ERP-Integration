@@ -9,6 +9,7 @@ erweitert. SevDesk bleibt die Buchhaltung; die App ergänzt den **Einkauf**:
 - Bestand als Delta an SevDesk übertragen (Abgänge durch SevDesk-Rechnungen bleiben erhalten)
 - Lieferantenrechnungen erfassen und als Ausgabe-Beleg mit PDF an SevDesk übertragen
 - Mindestbestand je Artikel mit Hinweis in der Übersicht
+- Artikel ohne Lager (z. B. Dienstleistungen) per Haken ausblenden: bleiben mit SevDesk verbunden, erscheinen aber nicht in Lager und Bestellungen
 - Lizenzierung mit offline geprüften Lizenzschlüsseln, 30 Tage Testphase
 
 Das fachliche Konzept steht in [docs/KONZEPT.md](docs/KONZEPT.md).

@@ -1,6 +1,6 @@
 import { describe, expect, it, beforeEach } from 'vitest';
 import { openDatabase, DB } from '../src/core/db';
-import { createArticle, createSupplier, getArticle } from '../src/core/masterdata';
+import { articlesBelowMinStock, createArticle, createSupplier, getArticle, updateArticleLocal } from '../src/core/masterdata';
 import {
   adjustStock,
   cancelOrder,
@@ -113,6 +113,28 @@ describe('Wareneingang', () => {
     adjustStock(db, a.id, -2, 'Bruch');
     expect(getArticle(db, a.id).stock).toBe(-2);
     expect(() => adjustStock(db, a.id, 0, 'x')).toThrow();
+  });
+
+  it('führt keinen Bestand für Artikel, die kein Lagerartikel sind', () => {
+    const { s, a } = setup();
+    expect(getArticle(db, a.id).is_stock_item).toBe(1);
+    updateArticleLocal(db, a.id, { min_stock: 5 });
+    expect(articlesBelowMinStock(db).map((x) => x.id)).toEqual([a.id]);
+
+    updateArticleLocal(db, a.id, { is_stock_item: false });
+    expect(getArticle(db, a.id)).toMatchObject({ is_stock_item: 0, min_stock: 5 });
+    expect(articlesBelowMinStock(db)).toEqual([]);
+    expect(() => adjustStock(db, a.id, 1, 'x')).toThrow(/kein Lagerartikel/);
+
+    const o = createOrder(db, { supplier_id: s.id, lines: [{ article_id: a.id, quantity: 3 }] });
+    placeOrder(db, o.id);
+    const r = receiveGoods(db, { order_id: o.id, lines: [{ order_line_id: o.lines[0].id, quantity: 3 }] });
+    expect(r.status).toBe('received');
+    expect(getArticle(db, a.id).stock).toBe(0);
+    expect(dueEntries(db).filter((e) => e.type === 'stock_delta')).toEqual([]);
+
+    updateArticleLocal(db, a.id, { is_stock_item: true });
+    expect(getArticle(db, a.id).is_stock_item).toBe(1);
   });
 });
 

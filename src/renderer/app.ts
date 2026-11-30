@@ -230,7 +230,8 @@ function orderEditor(order: any | null, suppliers: any[], articles: any[]) {
 
   const addLine = (l: any = {}) => {
     const art = h('select', { 'data-f': 'article' }, h('option', { value: '' }, '– freie Position –'),
-      articles.map((a) => h('option', { value: a.id, selected: l.article_id === a.id }, `${a.part_number ? a.part_number + ' · ' : ''}${a.name}`)));
+      articles.filter((a) => a.is_stock_item || l.article_id === a.id)
+        .map((a) => h('option', { value: a.id, selected: l.article_id === a.id }, `${a.part_number ? a.part_number + ' · ' : ''}${a.name}`)));
     const desc = h('input', { 'data-f': 'desc', value: l.description ?? '' });
     const qty = h('input', { 'data-f': 'qty', type: 'number', min: '0', step: 'any', value: l.quantity ?? 1 });
     const price = h('input', { 'data-f': 'price', type: 'number', min: '0', step: '0.01', value: l.unit_price_net ?? 0 });
@@ -417,23 +418,54 @@ async function articlesView() {
     h('h1', {}, 'Artikel & Lager'),
     h('div', { class: 'toolbar' }, h('button', { class: 'secondary', onclick: () => newBox.classList.toggle('hidden') }, '+ Neuer Artikel')),
     newBox,
-    articles.length ? h('table', {},
-      h('thead', {}, h('tr', {}, h('th', {}, 'Nr.'), h('th', {}, 'Bezeichnung'), h('th', { class: 'num' }, 'EK netto'), h('th', { class: 'num' }, 'Bestand'),
-        h('th', {}, 'Mindestbestand'), h('th', {}, 'Korrektur'), h('th', {}, 'SevDesk'))),
-      h('tbody', {}, articles.map((a) => {
-        const min = h('input', { type: 'number', step: 'any', value: a.min_stock ?? '', class: 'w90' });
-        min.addEventListener('change', () => run(() => api.call('updateArticle', a.id, { min_stock: min.value === '' ? null : Number(min.value) }), 'Mindestbestand gespeichert'));
-        const delta = h('input', { type: 'number', step: 'any', placeholder: '±', class: 'w70' });
-        const reason = h('input', { placeholder: 'Grund', class: 'w110' });
-        return h('tr', {}, h('td', {}, a.part_number ?? ''), h('td', {}, a.name), h('td', { class: 'num' }, eur(a.purchase_price)),
-          h('td', { class: 'num' }, a.stock_enabled ? num(a.stock) : h('span', { class: 'muted' }, 'kein Lager')), h('td', {}, min),
-          h('td', {}, delta, ' ', reason, ' ', h('button', { class: 'secondary small-btn', onclick: async () => {
-            const d = Number(delta.value);
-            if (!d) return;
-            if (await run(() => api.call('adjustStock', a.id, d, reason.value || 'Korrektur'), 'Bestand korrigiert') !== undefined) go('articles');
-          } }, 'Buchen')),
-          h('td', {}, a.sevdesk_id ? h('span', { class: 'badge done' }, 'verbunden') : badge('pending')));
-      }))) : h('p', { class: 'muted' }, 'Noch keine Artikel. Synchronisiere mit SevDesk oder lege einen an.'));
+    articles.length ? stockTable(articles.filter((a) => a.is_stock_item))
+      : h('p', { class: 'muted' }, 'Noch keine Artikel. Synchronisiere mit SevDesk oder lege einen an.'),
+    otherArticlesTable(articles.filter((a) => !a.is_stock_item)));
+}
+
+/** Schalter „Lagerartikel“: rein lokal, ändert nichts in SevDesk. */
+function stockItemToggle(a: any) {
+  const cb = h('input', { type: 'checkbox', checked: !!a.is_stock_item, title: 'Im Lager führen' });
+  cb.addEventListener('change', async () => {
+    const ok = await run(() => api.call('updateArticle', a.id, { is_stock_item: cb.checked }),
+      cb.checked ? `„${a.name}“ ist jetzt Lagerartikel` : `„${a.name}“ ist kein Lagerartikel mehr`);
+    if (ok) go('articles');
+    else cb.checked = !cb.checked;
+  });
+  return cb;
+}
+
+function stockTable(articles: any[]) {
+  if (!articles.length) return h('p', { class: 'muted' }, 'Keine Lagerartikel. Setze unten bei einem Artikel den Haken „Lager“.');
+  return h('table', {},
+    h('thead', {}, h('tr', {}, h('th', {}, 'Lager'), h('th', {}, 'Nr.'), h('th', {}, 'Bezeichnung'), h('th', { class: 'num' }, 'EK netto'), h('th', { class: 'num' }, 'Bestand'),
+      h('th', {}, 'Mindestbestand'), h('th', {}, 'Korrektur'), h('th', {}, 'SevDesk'))),
+    h('tbody', {}, articles.map((a) => {
+      const min = h('input', { type: 'number', step: 'any', value: a.min_stock ?? '', class: 'w90' });
+      min.addEventListener('change', () => run(() => api.call('updateArticle', a.id, { min_stock: min.value === '' ? null : Number(min.value) }), 'Mindestbestand gespeichert'));
+      const delta = h('input', { type: 'number', step: 'any', placeholder: '±', class: 'w70' });
+      const reason = h('input', { placeholder: 'Grund', class: 'w110' });
+      return h('tr', {}, h('td', {}, stockItemToggle(a)), h('td', {}, a.part_number ?? ''), h('td', {}, a.name), h('td', { class: 'num' }, eur(a.purchase_price)),
+        h('td', { class: 'num' }, a.stock_enabled ? num(a.stock) : h('span', { class: 'muted' }, 'kein Lager')), h('td', {}, min),
+        h('td', {}, delta, ' ', reason, ' ', h('button', { class: 'secondary small-btn', onclick: async () => {
+          const d = Number(delta.value);
+          if (!d) return;
+          if (await run(() => api.call('adjustStock', a.id, d, reason.value || 'Korrektur'), 'Bestand korrigiert') !== undefined) go('articles');
+        } }, 'Buchen')),
+        h('td', {}, a.sevdesk_id ? h('span', { class: 'badge done' }, 'verbunden') : badge('pending')));
+    })));
+}
+
+function otherArticlesTable(articles: any[]) {
+  if (!articles.length) return null;
+  return h('div', {},
+    h('h2', {}, 'Keine Lagerartikel'),
+    h('p', { class: 'muted' }, 'Zum Beispiel Dienstleistungen. Sie bleiben mit SevDesk verbunden, erscheinen aber nicht im Lager und nicht bei Bestellungen.'),
+    h('table', {},
+      h('thead', {}, h('tr', {}, h('th', {}, 'Lager'), h('th', {}, 'Nr.'), h('th', {}, 'Bezeichnung'), h('th', { class: 'num' }, 'VK netto'), h('th', {}, 'SevDesk'))),
+      h('tbody', {}, articles.map((a) => h('tr', {}, h('td', {}, stockItemToggle(a)), h('td', {}, a.part_number ?? ''), h('td', {}, a.name),
+        h('td', { class: 'num' }, a.sale_price_net == null ? '' : eur(a.sale_price_net)),
+        h('td', {}, a.sevdesk_id ? h('span', { class: 'badge done' }, 'verbunden') : badge('pending')))))));
 }
 
 // ---------------------------------------------------------------------------
