@@ -135,6 +135,8 @@ export interface SupplierInvoice {
   sevdesk_voucher_id: string | null;
   status: 'pending' | 'transferred' | 'failed' | 'unclear';
   error: string | null;
+  /** Nur bei Rechnungen ohne Bestellung gesetzt. */
+  project_id: number | null;
 }
 
 // ---------------------------------------------------------------------------
@@ -511,6 +513,8 @@ export interface InvoiceInput {
   /** Ohne Angabe werden die Beträge aus der Bestellung übernommen. */
   positions?: { taxRate: number; net: number }[];
   file_path?: string | null;
+  /** Nur für Rechnungen ohne Bestellung; sonst gilt das Projekt der Bestellung. */
+  project_id?: number | null;
 }
 
 /** Erfasst eine Lieferantenrechnung und reiht die Übertragung als Beleg nach SevDesk ein. */
@@ -531,6 +535,8 @@ export function recordSupplierInvoice(db: DB, input: InvoiceInput): SupplierInvo
     if (!positions?.length) positions = order.totals.byTaxRate.map((g) => ({ taxRate: g.taxRate, net: g.net }));
   }
   if (!supplierId) throw new Error('Lieferant fehlt');
+  const projectId = !input.order_id && input.project_id ? Number(input.project_id) : null;
+  if (projectId && !db.prepare('SELECT 1 FROM projects WHERE id = ?').get(projectId)) throw new Error('Projekt nicht gefunden');
   getSupplier(db, supplierId);
   if (!positions?.length) throw new Error('Rechnungsbeträge fehlen');
   for (const p of positions) {
@@ -555,11 +561,11 @@ export function recordSupplierInvoice(db: DB, input: InvoiceInput): SupplierInvo
       db
         .prepare(
           `INSERT INTO supplier_invoices
-           (order_id, supplier_id, invoice_number, invoice_date, due_date, sum_net, sum_tax, sum_gross, tax_breakdown, file_path)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+           (order_id, supplier_id, invoice_number, invoice_date, due_date, sum_net, sum_tax, sum_gross, tax_breakdown, file_path, project_id)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(input.order_id ?? null, supplierId, number, input.invoice_date, input.due_date ?? null, sumNet, sumTax,
-          round(sumNet + sumTax, 2), JSON.stringify(breakdown), input.file_path ?? null).lastInsertRowid,
+          round(sumNet + sumTax, 2), JSON.stringify(breakdown), input.file_path ?? null, projectId).lastInsertRowid,
     );
     enqueue(db, 'supplier_invoice', { invoiceId: id });
     logEvent(db, 'invoice.recorded', `Lieferantenrechnung ${number} erfasst`, { id });
@@ -576,7 +582,8 @@ export function getInvoice(db: DB, id: number): SupplierInvoice {
 export function listInvoices(db: DB) {
   return db
     .prepare(
-      `SELECT i.*, s.name AS supplier_name, o.number AS order_number
+      `SELECT i.*, s.name AS supplier_name, o.number AS order_number,
+         (SELECT number FROM projects WHERE id = COALESCE(i.project_id, o.project_id)) AS project_number
        FROM supplier_invoices i JOIN suppliers s ON s.id = i.supplier_id
        LEFT JOIN purchase_orders o ON o.id = i.order_id ORDER BY i.id DESC`,
     )

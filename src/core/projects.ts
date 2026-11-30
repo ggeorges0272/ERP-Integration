@@ -250,6 +250,8 @@ export function setOrderProject(db: DB, orderId: number, projectId: number | nul
 /** Lieferantenrechnung ohne Bestellung einem Projekt zuordnen. */
 export function setInvoiceProject(db: DB, invoiceId: number, projectId: number | null): void {
   if (projectId) getProjectRow(db, projectId);
+  const inv = db.prepare('SELECT order_id FROM supplier_invoices WHERE id = ?').get(invoiceId) as { order_id: number | null } | undefined;
+  if (inv?.order_id) throw new Error('Diese Rechnung gehört zu einer Bestellung; ordne bitte die Bestellung dem Projekt zu');
   const r = db.prepare('UPDATE supplier_invoices SET project_id = ? WHERE id = ?').run(projectId || null, invoiceId);
   if (!r.changes) throw new Error(`Rechnung ${invoiceId} nicht gefunden`);
 }

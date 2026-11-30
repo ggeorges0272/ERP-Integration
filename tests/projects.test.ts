@@ -84,6 +84,23 @@ describe('Projekte', () => {
     expect(() => deleteProject(db, p.id)).toThrow(/zugeordnet/);
   });
 
+  it('rechnet Rechnungen ohne Bestellung über die Projektzuordnung ein', async () => {
+    const { setInvoiceProject } = await import('../src/core/projects');
+    const p = createProject(db, { name: 'P' });
+    const s = createSupplier(db, { name: 'Spedition' });
+    const a = recordSupplierInvoice(db, { supplier_id: s.id, project_id: p.id, invoice_number: 'F-1', invoice_date: '2026-12-01', positions: [{ taxRate: 19, net: 400 }] });
+    expect(a.project_id).toBe(p.id);
+    const b = recordSupplierInvoice(db, { supplier_id: s.id, invoice_number: 'F-2', invoice_date: '2026-12-01', positions: [{ taxRate: 19, net: 100 }] });
+    setInvoiceProject(db, b.id, p.id);
+    expect(getProject(db, p.id).figures).toMatchObject({ costActual: 500, costPlan: 500 });
+
+    const o = createOrder(db, { supplier_id: s.id, lines: [{ description: 'x', quantity: 1, unit_price_net: 1 }] });
+    placeOrder(db, o.id);
+    const c = recordSupplierInvoice(db, { order_id: o.id, project_id: p.id, invoice_number: 'F-3', invoice_date: '2026-12-01' });
+    expect(c.project_id).toBeNull();
+    expect(() => setInvoiceProject(db, c.id, p.id)).toThrow(/Bestellung/);
+  });
+
   it('wertet Stornorechnungen als Minderung', () => {
     const doc = toDocument('Invoice', { id: '9', invoiceType: 'SR', sumNet: '1000', sumGross: '1190' });
     expect(doc.sum_net).toBe(-1000);
