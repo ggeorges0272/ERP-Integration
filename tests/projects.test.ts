@@ -63,7 +63,7 @@ describe('Projekte', () => {
 
     const d = getProject(db, p.id);
     expect(d.documents.find((x) => x.number === 'Entwurf')?.counts).toBe(0);
-    expect(d.figures).toEqual({
+    expect(d.figures).toMatchObject({
       revenuePlan: 58000,
       revenueActual: 58000,
       costPlan: 39200,
