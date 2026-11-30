@@ -95,7 +95,7 @@ export class ErpService {
   updateSupplier = (id: number, input: Partial<md.SupplierInput>) => md.updateSupplier(this.db, id, input);
   listArticles = () => md.listArticles(this.db);
   createArticle = (input: md.ArticleInput) => (this.requireWrite(), md.createArticle(this.db, input));
-  updateArticle = (id: number, input: { min_stock?: number | null; purchase_price?: number }) =>
+  updateArticle = (id: number, input: md.ArticleLocalInput) =>
     md.updateArticleLocal(this.db, id, input);
   articlesBelowMinStock = () => md.articlesBelowMinStock(this.db);
   adjustStock = (articleId: number, delta: number, reason: string) =>

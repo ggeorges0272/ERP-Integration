@@ -26,6 +26,8 @@ export interface Article {
   tax_rate: number;
   stock: number;
   stock_enabled: number;
+  /** Lokal: 0 = kein Lagerartikel (z. B. Dienstleistung), taucht nicht in Lager und Bestellungen auf. */
+  is_stock_item: number;
   min_stock: number | null;
 }
 
@@ -107,16 +109,21 @@ export function createArticle(db: DB, input: ArticleInput): Article {
   })();
 }
 
-/** Nur lokale Felder (Mindestbestand, Einkaufspreis). */
-export function updateArticleLocal(
-  db: DB,
-  id: number,
-  input: { min_stock?: number | null; purchase_price?: number },
-): Article {
+export interface ArticleLocalInput {
+  min_stock?: number | null;
+  purchase_price?: number;
+  is_stock_item?: boolean;
+}
+
+/** Nur lokale Felder (Mindestbestand, Einkaufspreis, Lagerartikel ja/nein). */
+export function updateArticleLocal(db: DB, id: number, input: ArticleLocalInput): Article {
   const a = getArticle(db, id);
-  db.prepare(`UPDATE articles SET min_stock = ?, purchase_price = ?, updated_at = datetime('now') WHERE id = ?`).run(
+  db.prepare(
+    `UPDATE articles SET min_stock = ?, purchase_price = ?, is_stock_item = ?, updated_at = datetime('now') WHERE id = ?`,
+  ).run(
     input.min_stock === undefined ? a.min_stock : input.min_stock,
     input.purchase_price ?? a.purchase_price,
+    input.is_stock_item === undefined ? a.is_stock_item : input.is_stock_item ? 1 : 0,
     id,
   );
   return getArticle(db, id);
@@ -125,6 +132,7 @@ export function updateArticleLocal(
 /** Artikel unter Mindestbestand – Grundlage für Bestellvorschläge. */
 export function articlesBelowMinStock(db: DB): Article[] {
   return db
-    .prepare('SELECT * FROM articles WHERE min_stock IS NOT NULL AND stock < min_stock ORDER BY name')
+    .prepare(`SELECT * FROM articles WHERE is_stock_item = 1 AND stock_enabled = 1
+         AND min_stock IS NOT NULL AND stock < min_stock ORDER BY name`)
     .all() as Article[];
 }

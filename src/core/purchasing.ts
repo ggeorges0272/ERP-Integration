@@ -285,7 +285,7 @@ export function receiveGoods(db: DB, input: ReceiptInput): OrderDetail {
       db.prepare('UPDATE purchase_order_lines SET received_quantity = received_quantity + ? WHERE id = ?').run(qty, line.id);
       if (line.article_id) {
         const article = getArticle(db, line.article_id);
-        if (!article.stock_enabled) continue;
+        if (!article.stock_enabled || !article.is_stock_item) continue;
         const movementId = Number(
           db
             .prepare(
@@ -320,6 +320,7 @@ export function receiveGoods(db: DB, input: ReceiptInput): OrderDetail {
 export function adjustStock(db: DB, articleId: number, delta: number, reason: string): void {
   if (!Number.isFinite(delta) || delta === 0) throw new Error('Korrekturmenge ungültig');
   const article = getArticle(db, articleId);
+  if (!article.is_stock_item) throw new Error(`„${article.name}“ ist kein Lagerartikel`);
   db.transaction(() => {
     const movementId = Number(
       db
