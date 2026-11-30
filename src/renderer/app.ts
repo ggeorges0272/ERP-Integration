@@ -587,9 +587,11 @@ async function settingsView() {
   const [s, lic] = await Promise.all([api.call('getSettings'), api.call('licenseStatus')]);
   const token = h('input', { type: 'password', placeholder: s.hasToken ? '•••••••• (hinterlegt)' : 'API-Token aus SevDesk' });
   const inp = (name: string, extra: Record<string, any> = {}) => h('input', { name, value: s[name] ?? '', ...extra });
-  // Firmendaten kommen aus SevDesk (Einstellungen › Unternehmen); lokal nur änderbar, solange noch kein Abgleich lief.
+  // Firmendaten kommen aus SevDesk (Einstellungen › Unternehmen). Gesperrt ist nur, was SevDesk tatsächlich liefert;
+  // Felder ohne Wert in SevDesk (z. B. Fax, Finanzamt) bleiben hier änderbar.
   const fromSev = !!s.companyFromSevdesk;
-  const cin = (name: string) => inp(name, { disabled: fromSev });
+  const locked = new Set<string>(s.companyLockedKeys ?? []);
+  const cin = (name: string) => inp(name, locked.has(name) ? { disabled: true, title: 'Kommt aus SevDesk' } : {});
   const company = h('div', { class: 'form' },
     field('Firma', cin('company_name')), field('Inhaber', cin('company_owner')), field('Rechtsform', cin('company_legal_form')),
     field('Straße', cin('company_street')), field('PLZ und Ort', cin('company_zip_city')), field('Land', cin('company_country')),
@@ -601,8 +603,24 @@ async function settingsView() {
     id: 'Kunden-ID', name: 'Firma', ceoName: 'Inhaber', formOfCompany: 'Rechtsform', addressStreet: 'Straße', addressZip: 'PLZ',
     addressCity: 'Ort', addressCountry: 'Land (ID)', contactPhone: 'Telefon', contactFax: 'Fax', contactEmail: 'E-Mail',
     contactWebsite: 'Webseite', website: 'Webseite', bank: 'Bank', bankIban: 'IBAN', bankBic: 'BIC', vatNumber: 'USt-IdNr.',
-    taxNumber: 'Steuernummer', smallSettlement: 'Kleinunternehmer (1 = ja)', status: 'Status', type: 'Kontoart',
+    taxNumber: 'Steuernummer', smallSettlement: 'Kleinunternehmer (1 = ja)', status: 'Status', type: 'Tarif',
+    chartOfAccounts: 'Kontenrahmen', defaultCurrency: 'Währung', state: 'Bundesland', invoiceTimeToPay: 'Zahlungsziel (Tage)',
+    accountingSystem: 'Buchhaltungssystem', accountingChart: 'Kontenrahmen (Nr.)', companySize: 'Unternehmensgröße',
+    hasAccountant: 'Steuerberater angebunden (1 = ja)', subscriptionStartDate: 'Kunde seit', subscriptionCycle: 'Abrechnungszyklus (Monate)',
   };
+  const sv = (s.sevclientFields ?? {}) as Record<string, string>;
+  const chart = (sv.chartOfAccounts ?? '').toUpperCase();
+  const accountHint = chart === 'SKR04' ? 'z. B. ID des Kontos 5400 (Wareneingang, SKR04)'
+    : chart === 'SKR03' ? 'z. B. ID des Kontos 3400 (Wareneingang, SKR03)' : 'z. B. ID des Kontos Wareneingang';
+  const yesNo = (v?: string) => (v === undefined ? '–' : v === '1' || v === 'true' ? 'Ja' : 'Nein');
+  const bookkeepingInfo = Object.keys(sv).length
+    ? h('div', { class: 'form' },
+      field('Kontenrahmen', h('input', { value: chart || '–', disabled: true })),
+      field('Kleinunternehmer', h('input', { value: yesNo(sv.smallSettlement), disabled: true })),
+      field('Zahlungsziel Rechnungen', h('input', { value: sv.invoiceTimeToPay ? `${sv.invoiceTimeToPay} Tage` : '–', disabled: true })),
+      field('Währung', h('input', { value: sv.defaultCurrency || '–', disabled: true })),
+      field('Bundesland', h('input', { value: sv.state || '–', disabled: true })))
+    : null;
   const rawFields = Object.entries(s.sevclientFields ?? {}) as [string, string][];
   const allFromSev = rawFields.length
     ? h('details', { class: 'mt' }, h('summary', {}, `Alle Angaben aus SevDesk (${rawFields.length})`),
@@ -610,7 +628,7 @@ async function settingsView() {
     : null;
   const tech = h('div', { class: 'form' },
     field('Präfix Bestellnummer', inp('order_prefix', { placeholder: 'B' })),
-    field('Buchungskonto für Wareneinkauf (ID in SevDesk)', inp('voucher_account_id', { placeholder: 'z. B. ID des Kontos 3400' })),
+    field('Buchungskonto für Wareneinkauf (ID in SevDesk)', inp('voucher_account_id', { placeholder: accountHint })),
     field('Steuerregel für Belege (Buchhaltung 2.0)', inp('voucher_tax_rule_id', { placeholder: '9 = Vorsteuerabziehbare Aufwendungen' })),
     field('Abgleich alle … Minuten', inp('sync_interval_minutes', { type: 'number', min: '5', placeholder: '15' })),
     field('API-Adresse (nur für Tests ändern)', inp('sevdesk_base_url', { placeholder: 'https://my.sevdesk.de/api/v1' })));
@@ -634,11 +652,16 @@ async function settingsView() {
         } }, 'Speichern & Verbindung testen'))),
     h('div', { class: 'card' }, h('h2', { class: 'mt0' }, 'Firmendaten'),
       h('p', { class: 'muted small' }, fromSev
-        ? `Aus SevDesk übernommen (Einstellungen › Unternehmen), zuletzt am ${deDate(s.companyFromSevdesk)}. Ändern bitte in SevDesk; die App übernimmt es beim nächsten Sync. Die Daten stehen im Fuß jeder Bestellung.`
+        ? `Aus SevDesk übernommen (Einstellungen › Unternehmen), zuletzt am ${deDate(s.companyFromSevdesk)}. Graue Felder bitte in SevDesk ändern; die App übernimmt sie beim nächsten Sync. Weiße Felder kennt SevDesk nicht, die pflegst du hier. Die Daten stehen im Fuß jeder Bestellung.`
         : 'Werden beim ersten Sync aus SevDesk übernommen. Bis dahin kannst du sie hier eintragen.'),
       company, allFromSev),
-    h('div', { class: 'card' }, h('h2', { class: 'mt0' }, 'Buchhaltung & Abgleich'), tech),
-    h('div', { class: 'toolbar' }, h('button', { onclick: () => run(() => api.call('saveSettings', { ...(fromSev ? {} : readForm(company)), ...readForm(tech) }), 'Einstellungen gespeichert') }, 'Einstellungen speichern')),
+    h('div', { class: 'card' }, h('h2', { class: 'mt0' }, 'Buchhaltung & Abgleich'),
+      bookkeepingInfo && h('p', { class: 'muted small' }, 'Aus SevDesk (Buchhaltung & Steuer):'), bookkeepingInfo,
+      bookkeepingInfo && h('p', { class: 'muted small mt' }, 'Einstellungen dieser App:'), tech),
+    h('div', { class: 'toolbar' }, h('button', { onclick: () => {
+      const companyValues = Object.fromEntries(Object.entries(readForm(company)).filter(([k]) => !locked.has(k)));
+      return run(() => api.call('saveSettings', { ...companyValues, ...readForm(tech) }), 'Einstellungen gespeichert');
+    } }, 'Einstellungen speichern')),
     h('div', { class: 'card' }, h('h2', { class: 'mt0' }, 'Lizenz'),
       h('p', {}, lic.message),
       field('Lizenzschlüssel', licKey),
