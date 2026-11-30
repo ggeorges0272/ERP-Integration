@@ -343,10 +343,26 @@ const MIGRATIONS: string[] = [
   `,
 ];
 
-export function openDatabase(file: string): DB {
+/** Stand des Datenbankschemas dieser Programmversion (Anzahl der Migrationen). */
+export const SCHEMA_VERSION = MIGRATIONS.length;
+
+/**
+ * Öffnet die Datenbank und bringt das Schema auf den aktuellen Stand.
+ * beforeMigrate läuft nur, wenn eine bestehende Datenbank migriert wird (z. B. für eine Sicherung).
+ * Eine Datenbank einer neueren Programmversion wird nicht geöffnet, damit eine ältere App sie nicht beschädigt.
+ */
+export function openDatabase(file: string, opts: { beforeMigrate?: (db: DB, from: number, to: number) => void } = {}): DB {
   const db = new Database(file);
   db.pragma('journal_mode = WAL');
   db.pragma('foreign_keys = ON');
+  const current = db.pragma('user_version', { simple: true }) as number;
+  if (current > SCHEMA_VERSION) {
+    db.close();
+    throw new Error(
+      `Die Datenbank stammt aus einer neueren Programmversion (Schema ${current}, diese App kennt ${SCHEMA_VERSION}). Bitte die App aktualisieren.`,
+    );
+  }
+  if (current > 0 && current < SCHEMA_VERSION) opts.beforeMigrate?.(db, current, SCHEMA_VERSION);
   migrate(db);
   return db;
 }

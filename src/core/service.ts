@@ -1,4 +1,5 @@
 import { DB, getSetting, setSetting } from './db';
+import { getLogger } from './logger';
 import * as md from './masterdata';
 import * as po from './purchasing';
 import * as pj from './projects';
@@ -476,8 +477,10 @@ export class ErpService {
           ? `, ${pull.suppliers.removed + pull.articles.removed} in SevDesk gelöscht`
           : '');
       this.lastError = undefined;
+      getLogger().info('sync', 'Abgleich fertig', { result: this.lastResult });
     } catch (err) {
       this.lastError = (err as Error).message;
+      getLogger().error('sync', 'Abgleich fehlgeschlagen', err);
     } finally {
       this.syncing = false;
     }
@@ -493,7 +496,10 @@ export class ErpService {
         this.lastResult = `${r.processed} übertragen, ${r.failed} Fehler`;
         this.lastError = undefined;
       })
-      .catch((e) => (this.lastError = (e as Error).message))
+      .catch((e) => {
+        this.lastError = (e as Error).message;
+        getLogger().error('sync', 'Übertragung fehlgeschlagen', e);
+      })
       .finally(() => (this.syncing = false));
   }
 
