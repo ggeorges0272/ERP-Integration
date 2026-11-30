@@ -52,3 +52,4 @@ input.w70 { width: 70px; } input.w90 { width: 90px; } input.w110 { width: 110px;
 .tabs { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 12px; }
 .tab { background: transparent; color: var(--text); border: 1px solid var(--line); border-radius: 16px; padding: 4px 12px; }
 .tab.active { background: var(--accent); color: #fff; border-color: var(--accent); }
+input:disabled, select:disabled { background: var(--bg); color: var(--muted); cursor: default; }

@@ -8,6 +8,12 @@ export interface CompanyInfo {
   email?: string;
   phone?: string;
   vatId?: string;
+  owner?: string;
+  website?: string;
+  taxNumber?: string;
+  bankName?: string;
+  iban?: string;
+  bic?: string;
 }
 
 const eur = (n: number) =>
@@ -104,14 +110,21 @@ export function renderOrderPdf(order: OrderDetail, company: CompanyInfo): Promis
     }
 
     doc.page.margins.bottom = 0; // Fußzeile darf in den unteren Rand
-    doc.font('Helvetica').fontSize(8).fillColor('#555').text(
-      [company.name, company.email, company.phone, company.vatId ? `USt-IdNr. ${company.vatId}` : '']
-        .filter(Boolean)
-        .join(' · '),
-      left,
-      790,
-      { width: right - left, align: 'center' },
-    );
+    const footer = [
+      [company.name, company.owner ? `Inh. ${company.owner}` : '', company.street, company.zipCity],
+      [company.phone, company.email, company.website],
+      [
+        company.vatId ? `USt-IdNr. ${company.vatId}` : '',
+        company.taxNumber ? `St.-Nr. ${company.taxNumber}` : '',
+        company.bankName,
+        company.iban ? `IBAN ${company.iban}` : '',
+        company.bic ? `BIC ${company.bic}` : '',
+      ],
+    ]
+      .map((line) => line.filter(Boolean).join(' · '))
+      .filter(Boolean)
+      .join('\n');
+    doc.font('Helvetica').fontSize(8).fillColor('#555').text(footer, left, 780, { width: right - left, align: 'center' });
     doc.end();
   });
 }
