@@ -6,7 +6,7 @@ import Database from 'better-sqlite3';
 import { openDatabase, setSetting, SCHEMA_VERSION } from '../src/core/db';
 import { createFileLogger, getLogger, redact, setLogger, tailLog } from '../src/core/logger';
 import { checkBackupFile, createBackup, dailyBackupIfDue, finishRestore, listBackups, pruneBackups, stageRestore } from '../src/core/backup';
-import { enqueue, outboxHeldSince, releaseOutboxHold } from '../src/core/outbox';
+import { enqueue, outboxHeldSince, releaseOutboxHold, retryFailed } from '../src/core/outbox';
 import { pushToSevdesk } from '../src/core/sync';
 import { SevdeskClient } from '../src/core/sevdesk/client';
 import { diagnosticReport } from '../src/core/diagnostics';
@@ -135,7 +135,9 @@ describe('Wiederherstellung', () => {
     expect(releaseOutboxHold(restored, true)).toBe(restoredIds.length);
     expect(outboxHeldSince(restored)).toBeUndefined();
     const delta = restored.prepare(`SELECT status, last_error FROM sync_outbox WHERE type = 'stock_delta'`).get();
-    expect(delta).toMatchObject({ status: 'failed', last_error: expect.stringMatching(/Wiederherstellung verworfen/) });
+    expect(delta).toMatchObject({ status: 'discarded', last_error: expect.stringMatching(/Wiederherstellung verworfen/) });
+    // „Fehlgeschlagene erneut versuchen“ holt Verworfenes nicht zurück
+    expect(retryFailed(restored)).toBe(0);
     expect(restored.prepare('SELECT status FROM sync_outbox WHERE id = ?').get(later)).toEqual({ status: 'pending' });
     // Bewegung gilt als abgeglichen → der nächste Abgleich rechnet sie nicht erneut auf
     expect(restored.prepare('SELECT synced FROM stock_movements').get()).toEqual({ synced: 1 });

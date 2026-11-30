@@ -6,7 +6,8 @@ export interface OutboxEntry {
   id: number;
   type: OutboxType;
   payload: string;
-  status: 'pending' | 'done' | 'failed';
+  /** `discarded`: nach Wiederherstellung verworfen – endgültig, kein erneuter Versuch über „alle erneut“. */
+  status: 'pending' | 'done' | 'failed' | 'discarded';
   attempts: number;
   last_error: string | null;
   next_attempt_at: string;
@@ -55,7 +56,7 @@ export function retryFailed(db: DB): number {
 
 export function outboxSummary(db: DB): { pending: number; failed: number; entries: OutboxEntry[] } {
   const entries = db
-    .prepare(`SELECT * FROM sync_outbox WHERE status != 'done' ORDER BY id DESC LIMIT 100`)
+    .prepare(`SELECT * FROM sync_outbox WHERE status NOT IN ('done', 'discarded') ORDER BY id DESC LIMIT 100`)
     .all() as OutboxEntry[];
   return {
     pending: entries.filter((e) => e.status === 'pending').length,
@@ -94,26 +95,30 @@ export function heldEntries(db: DB): OutboxEntry[] {
 }
 
 /**
- * Hebt die Sperre auf. Mit `discard` werden die offenen Aufträge aus der Sicherung als
- * fehlgeschlagen markiert, statt sie zu senden; später erfasste Aufträge bleiben unberührt.
- * Die zugehörigen Lagerbewegungen gelten danach als abgeglichen, sonst rechnete der nächste
- * Abgleich sie erneut auf den SevDesk-Bestand.
+ * Hebt die Sperre auf. Mit `discard` werden die offenen Aufträge aus der Sicherung endgültig
+ * verworfen (Status `discarded`, kein erneuter Versuch über „Fehlgeschlagene erneut versuchen“);
+ * später erfasste Aufträge bleiben unberührt. Lagerbewegungen verworfener Deltas gelten als
+ * abgeglichen, sonst rechnete der nächste Abgleich sie erneut auf den SevDesk-Bestand.
+ * Belege werden „unklar“: dort lässt sich einzeln bestätigen oder erneut senden.
  */
 export function releaseOutboxHold(db: DB, discard: boolean): number {
   let changed = 0;
   db.transaction(() => {
     if (discard) {
-      const msg = 'Nach Wiederherstellung verworfen – vor erneutem Versuch in SevDesk prüfen, ob schon übertragen';
+      const msg = 'Nach Wiederherstellung verworfen';
       for (const e of heldEntries(db)) {
         const payload = JSON.parse(e.payload);
         if (e.type === 'supplier_invoice') {
-          db.prepare(`UPDATE supplier_invoices SET status = 'failed', error = ? WHERE id = ?`).run(msg, payload.invoiceId);
+          db.prepare(`UPDATE supplier_invoices SET status = 'unclear', error = ? WHERE id = ?`).run(
+            'Nach Wiederherstellung einer Sicherung unklar, ob der Beleg in SevDesk ist. Bitte prüfen und hier bestätigen.',
+            payload.invoiceId,
+          );
         }
         if (e.type === 'stock_delta') {
           const ids: number[] = payload.movementIds ?? [];
           if (ids.length) db.prepare(`UPDATE stock_movements SET synced = 1 WHERE id IN (${ids.map(() => '?').join(',')})`).run(...ids);
         }
-        db.prepare(`UPDATE sync_outbox SET status = 'failed', last_error = ? WHERE id = ?`).run(msg, e.id);
+        db.prepare(`UPDATE sync_outbox SET status = 'discarded', last_error = ?, done_at = datetime('now') WHERE id = ?`).run(msg, e.id);
         changed++;
       }
     }

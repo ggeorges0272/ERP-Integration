@@ -70,7 +70,7 @@ const today = () => {
 
 const STATUS: Record<string, string> = {
   draft: 'Entwurf', ordered: 'Bestellt', partially_received: 'Teilweise geliefert', received: 'Geliefert',
-  cancelled: 'Storniert', issued: 'Ausgestellt', open: 'Offen', pending: 'Wartet', unclear: 'Unklar – bitte prüfen', transferred: 'In SevDesk', failed: 'Fehler', done: 'Erledigt',
+  cancelled: 'Storniert', issued: 'Ausgestellt', open: 'Offen', pending: 'Wartet', unclear: 'Unklar – bitte prüfen', transferred: 'In SevDesk', failed: 'Fehler', done: 'Erledigt', discarded: 'Verworfen',
 };
 const badge = (s: string) => h('span', { class: `badge ${s}` }, STATUS[s] ?? s);
 const DELIVERY: Record<string, string> = {
@@ -1484,7 +1484,7 @@ async function syncView() {
       h('strong', {}, 'Übertragung zu SevDesk angehalten. '),
       `Seit ${new Date(status.heldSince.replace(' ', 'T') + 'Z').toLocaleString('de-DE')} ist eine Sicherung eingespielt. `,
       `${status.heldEntries} offene Vorgänge stammen aus der Sicherung und wurden eventuell schon übertragen – vor allem Bestandsänderungen würden sonst doppelt gebucht. `,
-      'Bitte in SevDesk prüfen und dann entscheiden. „Verwerfen“ betrifft nur diese Vorgänge, später erfasste bleiben erhalten.',
+      'Bitte in SevDesk prüfen und dann entscheiden. „Verwerfen“ betrifft nur diese Vorgänge, später erfasste bleiben erhalten; Belege kannst du danach einzeln unter Rechnungen klären.',
       h('div', { class: 'toolbar mt' },
         h('button', { onclick: async () => { if ((await run(() => api.call('releaseOutboxHold', false), 'Übertragung freigegeben')) !== undefined) go('sync'); } }, 'Offene Vorgänge senden'),
         h('button', { class: 'secondary', onclick: async () => { if ((await run(() => api.call('releaseOutboxHold', true), 'Offene Vorgänge verworfen')) !== undefined) go('sync'); } }, 'Offene Vorgänge verwerfen'))),
