@@ -126,6 +126,37 @@ describe('Abgleich aus SevDesk (Pull)', () => {
     expect(listContacts(db).find((c) => c.name === 'Eigene Kat')!.category_name).toBe('Kategorie 99');
   });
 
+  it('übernimmt Adresse, E-Mail, Telefon, Web und Steuernummern', async () => {
+    fake.contacts.push({ id: '1', name: 'Holz GmbH', category: { id: '2' }, vatNumber: 'DE123456789', taxNumber: '12/345/67890' });
+    fake.contacts.push({ id: '2', name: 'Kunde AG', category: { id: '3' } });
+    fake.addresses.push({ id: '20', contact: { id: '1' }, street: 'Waldweg 1', zip: '12345', city: 'Berlin', country: { id: '1' } });
+    fake.addresses.push({ id: '21', contact: { id: '1' }, street: 'Lager 9', zip: '99999', city: 'Hamburg', country: { id: '1' } });
+    fake.addresses.push({ id: '22', contact: { id: '2' }, street: 'Ring 3', zip: '1010', city: 'Wien', country: { id: '2' } });
+    fake.communicationWays.push(
+      { id: '30', contact: { id: '1' }, type: 'EMAIL', value: 'info@holz.de', main: '0' },
+      { id: '31', contact: { id: '1' }, type: 'EMAIL', value: 'bestellung@holz.de', main: '1' },
+      { id: '32', contact: { id: '1' }, type: 'PHONE', value: '030 123', main: '0' },
+      { id: '33', contact: { id: '1' }, type: 'WEB', value: 'holz.de', main: '0' },
+      { id: '34', contact: { id: '2' }, type: 'MOBILE', value: '0170 1', main: '1' },
+    );
+
+    await pullFromSevdesk(db, client);
+    const holz = listContacts(db).find((c) => c.name === 'Holz GmbH')!;
+    expect(holz).toMatchObject({
+      street: 'Waldweg 1', zip: '12345', city: 'Berlin', country: 'Deutschland', email: 'bestellung@holz.de',
+      phone: '030 123', website: 'holz.de', vat_number: 'DE123456789', tax_number: '12/345/67890',
+    });
+    expect(listContacts(db).find((c) => c.name === 'Kunde AG')).toMatchObject({ city: 'Wien', country: 'Österreich', mobile: '0170 1' });
+    expect(listSuppliers(db)[0]).toMatchObject({ street: 'Waldweg 1', zip: '12345', city: 'Berlin', country: 'Deutschland', email: 'bestellung@holz.de' });
+
+    // Abruf der Details scheitert: gespeicherte Werte bleiben, Abgleich läuft weiter
+    fake.failDetails = true;
+    fake.contacts[0].name = 'Holz GmbH & Co. KG';
+    await pullFromSevdesk(db, client);
+    expect(listContacts(db).find((c) => c.name === 'Holz GmbH & Co. KG')!.email).toBe('bestellung@holz.de');
+    expect(listSuppliers(db)[0].street).toBe('Waldweg 1');
+  });
+
   it('markiert nichts als gelöscht, wenn der Abruf fehlschlägt', async () => {
     fake.addPart({ id: '50', name: 'Schraube' });
     await pullFromSevdesk(db, client);

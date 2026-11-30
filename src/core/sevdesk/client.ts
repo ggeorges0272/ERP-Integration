@@ -26,7 +26,27 @@ export interface SevdeskContact {
   category?: { id: string } | null;
   /** Bei Personen: die Organisation, zu der sie als Ansprechpartner gehören. */
   parent?: { id: string } | null;
+  vatNumber?: string | null;
+  taxNumber?: string | null;
   update?: string;
+}
+
+export interface SevdeskContactAddress {
+  id: string;
+  contact?: { id: string } | null;
+  street?: string | null;
+  zip?: string | null;
+  city?: string | null;
+  country?: { id: string } | null;
+}
+
+export interface SevdeskCommunicationWay {
+  id: string;
+  contact?: { id: string } | null;
+  /** EMAIL, PHONE, MOBILE oder WEB */
+  type?: string | null;
+  value?: string | null;
+  main?: string | number | boolean | null;
 }
 
 export interface SevdeskCategory {
@@ -184,6 +204,22 @@ export class SevdeskClient {
   /** Alle Kontakte (Organisationen und Personen) aller Kategorien. */
   listContacts(): Promise<SevdeskContact[]> {
     return this.listAll<SevdeskContact>('/Contact', { depth: 1 });
+  }
+
+  /** Alle Adressen aller Kontakte (SevDesk speichert sie getrennt vom Kontakt). */
+  listContactAddresses(): Promise<SevdeskContactAddress[]> {
+    return this.listAll<SevdeskContactAddress>('/ContactAddress');
+  }
+
+  /** Alle E-Mail-Adressen, Telefonnummern und Webseiten aller Kontakte. */
+  listCommunicationWays(): Promise<SevdeskCommunicationWay[]> {
+    return this.listAll<SevdeskCommunicationWay>('/CommunicationWay');
+  }
+
+  /** Ländernamen (SevDesk liefert in Adressen nur die ID). */
+  async listCountries(): Promise<{ id: string; name: string }[]> {
+    const res = await this.request<{ objects: { id: string; name: string }[] }>('GET', '/StaticCountry', { query: { limit: 1000 } });
+    return res.objects ?? [];
   }
 
   /** Kontaktkategorien (Kunde, Lieferant, Partner, Interessent und eigene). */

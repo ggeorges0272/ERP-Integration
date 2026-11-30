@@ -485,17 +485,22 @@ async function contactsView() {
   const list = await api.call<any[]>('listContacts');
   const categories = [...new Set(list.map((c) => c.category_name).filter(Boolean))].sort((a, b) => a.localeCompare(b, 'de'));
   const category = h('select', {}, h('option', { value: '' }, 'Alle Kategorien'), categories.map((c) => h('option', { value: c }, c)));
-  const search = h('input', { type: 'search', placeholder: 'Name oder Kundennr. suchen', class: 'w220' });
+  const search = h('input', { type: 'search', placeholder: 'Name, Kundennr., Ort, E-Mail', class: 'w220' });
   const tbody = h('tbody', {});
   const count = h('span', { class: 'muted' });
   const render = () => {
     const q = search.value.trim().toLowerCase();
     const rows = list.filter((c) => (!category.value || c.category_name === category.value) &&
-      (!q || c.name.toLowerCase().includes(q) || (c.customer_number ?? '').toLowerCase().includes(q)));
+      (!q || [c.name, c.customer_number, c.city, c.email].some((v) => (v ?? '').toLowerCase().includes(q))));
     tbody.replaceChildren(...rows.map((c) => h('tr', {},
-      h('td', {}, c.customer_number ?? ''), h('td', {}, c.name),
+      h('td', {}, c.customer_number ?? ''),
+      h('td', {}, h('div', {}, c.name), h('div', { class: 'muted' },
+        c.is_person ? (c.parent_name ? `Ansprechpartner bei ${c.parent_name}` : 'Person') : 'Organisation')),
       h('td', {}, c.category_name ?? ''),
-      h('td', { class: 'muted' }, c.is_person ? (c.parent_name ? `Ansprechpartner bei ${c.parent_name}` : 'Person') : 'Organisation'))));
+      h('td', {}, [c.street, [c.zip, c.city].filter(Boolean).join(' '), c.country].filter(Boolean).join(', ')),
+      h('td', {}, [c.email, c.phone, c.mobile, c.website].filter(Boolean).map((v) => h('div', {}, v))),
+      h('td', {}, [c.vat_number ? `USt-IdNr. ${c.vat_number}` : '', c.tax_number ? `St.-Nr. ${c.tax_number}` : '']
+        .filter(Boolean).map((v) => h('div', {}, v))))));
     count.textContent = `${rows.length} von ${list.length} Kontakten`;
   };
   category.addEventListener('change', render);
@@ -506,7 +511,8 @@ async function contactsView() {
     h('p', { class: 'muted' }, 'Alle Kontakte aus SevDesk, z. B. Kunden, Lieferanten, Partner und Interessenten. Bearbeitet werden sie in SevDesk; die App übernimmt Änderungen beim nächsten Sync.'),
     list.length
       ? h('div', {}, h('div', { class: 'toolbar' }, category, ' ', search, ' ', count),
-        h('table', {}, h('thead', {}, h('tr', {}, h('th', {}, 'Kundennr.'), h('th', {}, 'Name'), h('th', {}, 'Kategorie'), h('th', {}, 'Art'))), tbody))
+        h('table', {}, h('thead', {}, h('tr', {}, h('th', {}, 'Kundennr.'), h('th', {}, 'Name'), h('th', {}, 'Kategorie'), h('th', {}, 'Adresse'),
+          h('th', {}, 'Kontakt'), h('th', {}, 'Steuer'))), tbody))
       : h('p', { class: 'muted' }, 'Noch keine Kontakte. Klicke auf „Jetzt synchronisieren“.'));
 }
 
@@ -518,7 +524,7 @@ async function suppliersView() {
     field('PLZ', h('input', { name: 'zip' })), field('Ort', h('input', { name: 'city' })), field('Land', h('input', { name: 'country' })));
   return h('div', {},
     h('h1', {}, 'Lieferanten'),
-    h('p', { class: 'muted' }, 'Lieferanten kommen aus SevDesk (Kategorie „Lieferant“). Neue Lieferanten werden auch in SevDesk angelegt. Adresse und E-Mail werden für das Bestell-PDF genutzt.'),
+    h('p', { class: 'muted' }, 'Lieferanten kommen aus SevDesk (Kategorie „Lieferant“). Neue Lieferanten werden auch in SevDesk angelegt. Adresse und E-Mail kommen beim Sync aus SevDesk und werden für das Bestell-PDF genutzt. Hier eingetragene Werte gelten nur, solange SevDesk keine Angabe hat.'),
     form,
     h('div', { class: 'toolbar' }, h('button', { onclick: async () => {
       if (await run(() => api.call('createSupplier', readForm(form)), 'Lieferant angelegt')) go('suppliers');

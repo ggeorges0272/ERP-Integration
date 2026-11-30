@@ -8,7 +8,9 @@ import {
   sameQuantity,
   SevdeskCategory,
   SevdeskClient,
+  SevdeskCommunicationWay,
   SevdeskContact,
+  SevdeskContactAddress,
   SevdeskError,
   SevdeskPart,
   SUPPLIER_CATEGORY_ID,
@@ -135,11 +137,12 @@ export async function pullFromSevdesk(db: DB, client: SevdeskClient): Promise<Pu
     }[]);
   const suppliersBefore = linkedBefore('suppliers');
   const articlesBefore = linkedBefore('articles');
-  const [allContacts, parts, categories] = await Promise.all([
+  const [allContacts, parts, categories, details] = await Promise.all([
     client.listContacts(),
     client.listParts(),
     // Nur für die Anzeige; ein Fehler hier soll den Abgleich nicht verhindern.
     client.listContactCategories().catch(() => [] as SevdeskCategory[]),
+    loadContactDetails(client),
   ]);
   const contacts = allContacts.filter((c) => String(c.category?.id) === String(SUPPLIER_CATEGORY_ID));
   const result: PullResult = {
@@ -234,7 +237,7 @@ export async function pullFromSevdesk(db: DB, client: SevdeskClient): Promise<Pu
     result.suppliers.removed = markRemoved('suppliers', suppliersBefore, new Set(contacts.map((c) => String(c.id))));
     result.articles.removed = markRemoved('articles', articlesBefore, new Set(parts.map((p) => String(p.id))));
 
-    result.contacts = mirrorContacts(db, allContacts, categories);
+    result.contacts = mirrorContacts(db, allContacts, categories, details);
 
     setSetting(db, 'last_pull_at', new Date().toISOString());
     logEvent(db, 'sync.pull', 'Abgleich mit SevDesk', result);
@@ -416,15 +419,33 @@ async function processEntry(
 const DEFAULT_CATEGORY_NAMES: Record<string, string> = { '2': 'Lieferant', '3': 'Kunde', '4': 'Partner', '28': 'Interessent' };
 
 /** Spiegelt alle SevDesk-Kontakte in die Tabelle contacts (nur lesend, SevDesk ist führend). */
-function mirrorContacts(db: DB, contacts: SevdeskContact[], categories: SevdeskCategory[]): number {
+function mirrorContacts(
+  db: DB,
+  contacts: SevdeskContact[],
+  categories: SevdeskCategory[],
+  details: Map<string, ContactDetails> | null,
+): number {
   const names = new Map<string, string>(Object.entries(DEFAULT_CATEGORY_NAMES));
   for (const c of categories) if (c?.id != null && c.name) names.set(String(c.id), c.name);
   const upsert = db.prepare(
-    `INSERT INTO contacts (sevdesk_id, name, customer_number, category_id, category_name, is_person, parent_sevdesk_id)
-     VALUES (@sevdesk_id, @name, @customer_number, @category_id, @category_name, @is_person, @parent_sevdesk_id)
+    `INSERT INTO contacts (sevdesk_id, name, customer_number, category_id, category_name, is_person, parent_sevdesk_id,
+       vat_number, tax_number)
+     VALUES (@sevdesk_id, @name, @customer_number, @category_id, @category_name, @is_person, @parent_sevdesk_id,
+       @vat_number, @tax_number)
      ON CONFLICT(sevdesk_id) DO UPDATE SET name = excluded.name, customer_number = excluded.customer_number,
        category_id = excluded.category_id, category_name = excluded.category_name, is_person = excluded.is_person,
-       parent_sevdesk_id = excluded.parent_sevdesk_id, deleted_in_sevdesk = 0, updated_at = datetime('now')`,
+       parent_sevdesk_id = excluded.parent_sevdesk_id, vat_number = excluded.vat_number, tax_number = excluded.tax_number,
+       deleted_in_sevdesk = 0, updated_at = datetime('now')`,
+  );
+  // Nur wenn Adressen und Kommunikationswege abgerufen werden konnten; sonst bleiben die alten Werte.
+  const setDetails = db.prepare(
+    `UPDATE contacts SET street = @street, zip = @zip, city = @city, country = @country, email = @email, phone = @phone,
+       mobile = @mobile, website = @website WHERE sevdesk_id = @sevdesk_id`,
+  );
+  // Lieferanten: SevDesk ist führend, lokal eingetragene Werte bleiben nur, wenn SevDesk nichts hat.
+  const setSupplierDetails = db.prepare(
+    `UPDATE suppliers SET street = COALESCE(@street, street), zip = COALESCE(@zip, zip), city = COALESCE(@city, city),
+       country = COALESCE(@country, country), email = COALESCE(@email, email) WHERE sevdesk_id = @sevdesk_id`,
   );
   const seen = new Set<string>();
   for (const c of contacts) {
@@ -439,7 +460,14 @@ function mirrorContacts(db: DB, contacts: SevdeskContact[], categories: SevdeskC
       category_name: categoryId ? names.get(categoryId) ?? `Kategorie ${categoryId}` : null,
       is_person: c.name ? 0 : 1,
       parent_sevdesk_id: c.parent?.id != null ? String(c.parent.id) : null,
+      vat_number: c.vatNumber || null,
+      tax_number: c.taxNumber || null,
     });
+    if (details) {
+      const d = { ...EMPTY_DETAILS, ...details.get(id), sevdesk_id: id };
+      setDetails.run(d);
+      setSupplierDetails.run({ sevdesk_id: id, street: d.street, zip: d.zip, city: d.city, country: d.country, email: d.email });
+    }
   }
   const mark = db.prepare(`UPDATE contacts SET deleted_in_sevdesk = 1, updated_at = datetime('now') WHERE id = ?`);
   for (const row of db.prepare('SELECT id, sevdesk_id FROM contacts WHERE deleted_in_sevdesk = 0').all() as {
@@ -449,4 +477,63 @@ function mirrorContacts(db: DB, contacts: SevdeskContact[], categories: SevdeskC
     if (!seen.has(row.sevdesk_id)) mark.run(row.id);
   }
   return contacts.length;
+}
+
+interface ContactDetails {
+  street: string | null;
+  zip: string | null;
+  city: string | null;
+  country: string | null;
+  email: string | null;
+  phone: string | null;
+  mobile: string | null;
+  website: string | null;
+}
+
+const EMPTY_DETAILS: ContactDetails = {
+  street: null, zip: null, city: null, country: null, email: null, phone: null, mobile: null, website: null,
+};
+
+/**
+ * Adressen und Kommunikationswege liegen in SevDesk in eigenen Tabellen. Liefert null, wenn sie nicht
+ * abgerufen werden konnten – dann bleiben die gespeicherten Werte unverändert.
+ */
+async function loadContactDetails(client: SevdeskClient): Promise<Map<string, ContactDetails> | null> {
+  let addresses: SevdeskContactAddress[];
+  let ways: SevdeskCommunicationWay[];
+  try {
+    [addresses, ways] = await Promise.all([client.listContactAddresses(), client.listCommunicationWays()]);
+  } catch {
+    return null;
+  }
+  const countries = new Map<string, string>(
+    (await client.listCountries().catch(() => [])).map((c) => [String(c.id), c.name]),
+  );
+  const out = new Map<string, ContactDetails>();
+  const get = (id: string) => {
+    let d = out.get(id);
+    if (!d) out.set(id, (d = { ...EMPTY_DETAILS }));
+    return d;
+  };
+  // Erste Adresse je Kontakt (niedrigste ID).
+  for (const a of [...addresses].sort((x, y) => Number(x.id) - Number(y.id))) {
+    if (a.contact?.id == null) continue;
+    const d = get(String(a.contact.id));
+    if (d.street || d.zip || d.city) continue;
+    d.street = a.street || null;
+    d.zip = a.zip || null;
+    d.city = a.city || null;
+    const countryId = a.country?.id != null ? String(a.country.id) : null;
+    d.country = countryId ? countries.get(countryId) ?? null : null;
+  }
+  // Je Art die als Haupt markierte, sonst die erste.
+  const field: Record<string, keyof ContactDetails> = { EMAIL: 'email', PHONE: 'phone', MOBILE: 'mobile', WEB: 'website' };
+  const sorted = [...ways].sort((x, y) => Number(toBool(y.main)) - Number(toBool(x.main)) || Number(x.id) - Number(y.id));
+  for (const w of sorted) {
+    const key = field[String(w.type ?? '').toUpperCase()];
+    if (!key || w.contact?.id == null || !w.value) continue;
+    const d = get(String(w.contact.id));
+    if (!d[key]) d[key] = w.value.trim();
+  }
+  return out;
 }

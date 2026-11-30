@@ -150,6 +150,16 @@ export interface Contact {
   category_name: string | null;
   is_person: number;
   parent_sevdesk_id: string | null;
+  street: string | null;
+  zip: string | null;
+  city: string | null;
+  country: string | null;
+  email: string | null;
+  phone: string | null;
+  mobile: string | null;
+  website: string | null;
+  vat_number: string | null;
+  tax_number: string | null;
   /** Name der Organisation, falls der Kontakt dort Ansprechpartner ist. */
   parent_name: string | null;
   deleted_in_sevdesk: number;

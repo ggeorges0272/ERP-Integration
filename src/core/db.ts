@@ -157,6 +157,16 @@ const MIGRATIONS: string[] = [
     category_name TEXT,
     is_person INTEGER NOT NULL DEFAULT 0,
     parent_sevdesk_id TEXT,
+    street TEXT,
+    zip TEXT,
+    city TEXT,
+    country TEXT,
+    email TEXT,
+    phone TEXT,
+    mobile TEXT,
+    website TEXT,
+    vat_number TEXT,
+    tax_number TEXT,
     deleted_in_sevdesk INTEGER NOT NULL DEFAULT 0,
     updated_at TEXT NOT NULL DEFAULT (datetime('now'))
   );
