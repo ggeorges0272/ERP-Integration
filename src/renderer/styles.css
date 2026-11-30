@@ -63,3 +63,4 @@ input:disabled, select:disabled { background: var(--bg); color: var(--muted); cu
 .lines td input[type=number] { max-width: 110px; }
 .lines td input[data-f=qty], .lines td input[data-f=tax] { max-width: 75px; }
 .lines td.desc-cell { min-width: 240px; }
+.logo-preview { max-height: 48px; max-width: 160px; border: 1px solid var(--line); border-radius: 4px; padding: 4px; background: #fff; }

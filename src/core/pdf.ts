@@ -52,6 +52,12 @@ const eur = (n: number) =>
 const qty = (n: number) => n.toLocaleString('de-DE', { maximumFractionDigits: 3 });
 const deDate = (iso: string | null | undefined) => (iso ? iso.slice(0, 10).split('-').reverse().join('.') : '');
 
+/** „https://robo-tegg.de/“ → „www.robo-tegg.de“ (wie auf Briefpapier üblich). */
+export function displayWebsite(url: string): string {
+  const host = url.trim().replace(/^https?:\/\//i, '').replace(/\/+$/, '');
+  return /^www\./i.test(host) || host.split('/')[0].split('.').length > 2 ? host : `www.${host}`;
+}
+
 const GREY = '#6b6b6b';
 const LIGHT = '#e6e6e6';
 const LINE = '#bdbdbd';
@@ -284,7 +290,7 @@ export function renderOrderPdf(order: OrderDetail, company: CompanyInfo, tpl: Or
     // --- Fußzeile mit Seitenzahl ---------------------------------------------------------------------------
     const cols = [
       [company.name, company.street, company.zipCity, company.country],
-      [company.phone ? `Tel. ${company.phone}` : '', company.email ? `E-Mail ${company.email}` : '', company.website ? `Web ${company.website.replace(/^https?:\/\//, '').replace(/\/$/, '')}` : ''],
+      [company.phone ? `Tel. ${company.phone}` : '', company.email ? `E-Mail ${company.email}` : '', company.website ? `Web ${displayWebsite(company.website)}` : ''],
       [company.owner ? `Inhaber ${company.owner}` : '', company.vatId ? `USt-IdNr. ${company.vatId}` : '', company.taxNumber ? `Steuer-Nr. ${company.taxNumber}` : ''],
       [company.bankName ? `Bank ${company.bankName}` : '', company.iban ? `IBAN ${company.iban.replace(/\s+/g, '').replace(/(.{4})(?=.)/g, '$1 ')}` : '', company.bic ? `BIC ${company.bic}` : ''],
     ].map((col) => col.filter(Boolean).join('\n'));

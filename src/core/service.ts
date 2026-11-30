@@ -226,6 +226,42 @@ export class ErpService {
   }
 
   orderPdf(id: number): Promise<Buffer> {
+    return this.renderOrder(po.getOrder(this.db, id));
+  }
+
+  /** Vorschau der Bestellvorlage: letzte Bestellung, sonst ein Beispiel. */
+  templatePreviewPdf(): Promise<Buffer> {
+    const last = this.db.prepare('SELECT id FROM purchase_orders ORDER BY id DESC LIMIT 1').get() as { id: number } | undefined;
+    if (last) return this.orderPdf(last.id);
+    const lines = [
+      { id: 0, order_id: 0, position: 1, article_id: null, description: 'Beispielposition', quantity: 2, unit_price_net: 100, tax_rate: 19,
+        received_quantity: 0, part_number: 'A-100', unit: 'Stk.', long_text: '• Detail eins\n• Detail zwei' },
+    ];
+    return this.renderOrder({
+      id: 0, number: 'B-0000-0000', supplier_id: 0, status: 'draft', order_date: new Date().toISOString().slice(0, 10),
+      expected_date: null, notes: null, created_at: new Date().toISOString(), quote_number: 'A-12345',
+      quote_date: new Date().toISOString().slice(0, 10), quote_file: null, contact_person: 'Herr Max Muster',
+      our_customer_number: '10001', delivery_time: 'KW 10', delivery_address: null, shipping_method: 'Spedition',
+      delivery_terms: null, payment_terms: '30 Tage netto',
+      supplier: { id: 0, sevdesk_id: null, name: 'Beispiel Lieferant GmbH', customer_number: null, email: null, street: 'Musterweg 1',
+        zip: '12345', city: 'Musterstadt', country: 'Deutschland', deleted_in_sevdesk: 0 },
+      supplier_number: 'L-1000', lines, totals: po.computeTotals(lines), receipts: [], invoices: [],
+    });
+  }
+
+  /** Gewähltes Logo als Data-URL für die Einstellungsseite (leer, wenn keines gewählt oder unlesbar). */
+  orderLogoPreview(): string {
+    const file = getSetting(this.db, 'order_logo_file');
+    if (!file) return '';
+    try {
+      const mime = /\.jpe?g$/i.test(file) ? 'image/jpeg' : 'image/png';
+      return `data:${mime};base64,${readFileSync(file).toString('base64')}`;
+    } catch {
+      return '';
+    }
+  }
+
+  private renderOrder(order: po.OrderDetail): Promise<Buffer> {
     const s = this.getSettings();
     const company: CompanyInfo = {
       name: s.company_name || 'Ihre Firma',
@@ -251,7 +287,7 @@ export class ErpService {
       }
     }
     const d = s.orderTemplateDefaults;
-    return renderOrderPdf(po.getOrder(this.db, id), company, {
+    return renderOrderPdf(order, company, {
       logo,
       buyerName: s.order_buyer_name || d.buyerName,
       buyerPhone: s.order_buyer_phone || d.buyerPhone,
@@ -332,7 +368,7 @@ export const IPC_METHODS = [
   'getSettings', 'saveSettings', 'setToken', 'testConnection', 'licenseStatus', 'activateLicense',
   'listSuppliers', 'createSupplier', 'updateSupplier', 'listContacts', 'contactCategories', 'countries', 'createContact', 'listArticles', 'createArticle', 'updateArticle',
   'articlesBelowMinStock', 'adjustStock', 'listMovements',
-  'listOrders', 'getOrder', 'orderDefaults', 'nextOrderNumber', 'setNextOrderNumber', 'supplierContactPersons', 'createOrder', 'updateOrder', 'deleteDraft', 'placeOrder', 'cancelOrder',
+  'listOrders', 'getOrder', 'orderDefaults', 'nextOrderNumber', 'setNextOrderNumber', 'orderLogoPreview', 'supplierContactPersons', 'createOrder', 'updateOrder', 'deleteDraft', 'placeOrder', 'cancelOrder',
   'receiveGoods', 'listInvoices', 'recordInvoice', 'resolveUnclearInvoice',
   'syncNow', 'syncStatus', 'outbox', 'retryFailed', 'recentEvents',
 ] as const satisfies readonly (keyof ErpService)[];

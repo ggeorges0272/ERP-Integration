@@ -9,4 +9,5 @@ contextBridge.exposeInMainWorld('erp', {
   openDataFile: (file: string) => ipcRenderer.invoke('erp:openDataFile', file),
   pickOrderLogo: () => ipcRenderer.invoke('erp:pickOrderLogo'),
   clearOrderLogo: () => ipcRenderer.invoke('erp:clearOrderLogo'),
+  previewOrderPdf: (orderId: number | null) => ipcRenderer.invoke('erp:previewOrderPdf', orderId),
 });
