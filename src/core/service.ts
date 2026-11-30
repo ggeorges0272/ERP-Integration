@@ -13,7 +13,8 @@ import {
   resolveUnclearInvoice,
 } from './sync';
 import { SevdeskClient, DEFAULT_BASE_URL, FetchLike } from './sevdesk/client';
-import { renderOrderPdf, CompanyInfo } from './pdf';
+import { readFileSync } from 'node:fs';
+import { renderOrderPdf, CompanyInfo, defaultHints, DEFAULT_INTRO } from './pdf';
 import { activateLicense, licenseStatus } from './license';
 
 /** Einstellungen, die die Oberfläche lesen und schreiben darf (ohne Token). */
@@ -37,6 +38,17 @@ export const EDITABLE_SETTINGS = [
   'company_tax_number',
   'company_tax_office',
   'order_prefix',
+  'order_buyer_name',
+  'order_buyer_phone',
+  'order_buyer_email',
+  'order_intro',
+  'order_hints',
+  'order_closing',
+  'order_confirmation_box',
+  'order_default_delivery_address',
+  'order_default_shipping_method',
+  'order_default_delivery_terms',
+  'order_default_payment_terms',
   'voucher_account_id',
   'voucher_tax_rule_id',
   'sync_interval_minutes',
@@ -79,6 +91,8 @@ export class ErpService {
     companyFromSevdesk: string;
     sevclientFields: Record<string, string>;
     companyLockedKeys: string[];
+    orderLogoFile: string;
+    orderTemplateDefaults: { intro: string; hints: string; buyerName: string; buyerPhone: string; buyerEmail: string };
   } {
     const out = {} as Record<EditableSetting, string>;
     for (const k of EDITABLE_SETTINGS) out[k] = getSetting(this.db, k) ?? '';
@@ -94,6 +108,14 @@ export class ErpService {
       companyFromSevdesk: getSetting(this.db, 'company_from_sevdesk') || '',
       sevclientFields,
       companyLockedKeys: companyKeysFromSevdesk(this.db),
+      orderLogoFile: getSetting(this.db, 'order_logo_file') || '',
+      orderTemplateDefaults: {
+        intro: DEFAULT_INTRO,
+        hints: defaultHints(out.company_email),
+        buyerName: out.company_owner,
+        buyerPhone: out.company_phone,
+        buyerEmail: out.company_email,
+      },
     };
   }
 
@@ -180,12 +202,34 @@ export class ErpService {
     return r;
   };
 
+  /** Logo für das Bestellschreiben (Pfad im Datenordner; vom Hauptprozess gesetzt, leer = ohne Logo). */
+  setOrderLogo(file: string | null): void {
+    setSetting(this.db, 'order_logo_file', file ?? '');
+  }
+
+  orderDefaults = (supplierId: number) => po.orderDefaults(this.db, supplierId);
+  attachQuote = (id: number, file: string) => po.attachQuote(this.db, id, file);
+
+  /** Ansprechpartner (Personen) eines Lieferanten aus SevDesk, für „z. Hd.“. */
+  supplierContactPersons(supplierId: number): string[] {
+    const s = md.getSupplier(this.db, supplierId);
+    if (!s.sevdesk_id) return [];
+    return (
+      this.db
+        .prepare(
+          `SELECT name FROM contacts WHERE parent_sevdesk_id = ? AND is_person = 1 AND deleted_in_sevdesk = 0 ORDER BY name COLLATE NOCASE`,
+        )
+        .all(s.sevdesk_id) as { name: string }[]
+    ).map((r) => r.name);
+  }
+
   orderPdf(id: number): Promise<Buffer> {
     const s = this.getSettings();
     const company: CompanyInfo = {
       name: s.company_name || 'Ihre Firma',
       street: s.company_street,
       zipCity: s.company_zip_city,
+      country: s.company_country,
       email: s.company_email,
       phone: s.company_phone,
       vatId: s.company_vat_id,
@@ -196,7 +240,25 @@ export class ErpService {
       iban: s.company_iban,
       bic: s.company_bic,
     };
-    return renderOrderPdf(po.getOrder(this.db, id), company);
+    let logo: Buffer | undefined;
+    if (s.orderLogoFile) {
+      try {
+        logo = readFileSync(s.orderLogoFile);
+      } catch {
+        /* Logo fehlt: ohne Logo drucken */
+      }
+    }
+    const d = s.orderTemplateDefaults;
+    return renderOrderPdf(po.getOrder(this.db, id), company, {
+      logo,
+      buyerName: s.order_buyer_name || d.buyerName,
+      buyerPhone: s.order_buyer_phone || d.buyerPhone,
+      buyerEmail: s.order_buyer_email || d.buyerEmail,
+      intro: s.order_intro || d.intro,
+      hints: s.order_hints || d.hints,
+      closing: s.order_closing || undefined,
+      confirmationBox: s.order_confirmation_box !== '0',
+    });
   }
 
   // --- Sync -------------------------------------------------------------------
@@ -268,7 +330,7 @@ export const IPC_METHODS = [
   'getSettings', 'saveSettings', 'setToken', 'testConnection', 'licenseStatus', 'activateLicense',
   'listSuppliers', 'createSupplier', 'updateSupplier', 'listContacts', 'contactCategories', 'countries', 'createContact', 'listArticles', 'createArticle', 'updateArticle',
   'articlesBelowMinStock', 'adjustStock', 'listMovements',
-  'listOrders', 'getOrder', 'createOrder', 'updateOrder', 'deleteDraft', 'placeOrder', 'cancelOrder',
+  'listOrders', 'getOrder', 'orderDefaults', 'supplierContactPersons', 'createOrder', 'updateOrder', 'deleteDraft', 'placeOrder', 'cancelOrder',
   'receiveGoods', 'listInvoices', 'recordInvoice', 'resolveUnclearInvoice',
   'syncNow', 'syncStatus', 'outbox', 'retryFailed', 'recentEvents',
 ] as const satisfies readonly (keyof ErpService)[];

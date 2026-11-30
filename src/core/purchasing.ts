@@ -22,6 +22,18 @@ export interface PurchaseOrder {
   expected_date: string | null;
   notes: string | null;
   created_at: string;
+  quote_number: string | null;
+  quote_date: string | null;
+  /** Kopie des Lieferantenangebots im Datenordner. */
+  quote_file: string | null;
+  contact_person: string | null;
+  our_customer_number: string | null;
+  /** Freitext, z. B. „KW 04 2027“; hat Vorrang vor expected_date. */
+  delivery_time: string | null;
+  delivery_address: string | null;
+  shipping_method: string | null;
+  delivery_terms: string | null;
+  payment_terms: string | null;
 }
 
 export interface PurchaseOrderLine {
@@ -34,6 +46,9 @@ export interface PurchaseOrderLine {
   unit_price_net: number;
   tax_rate: number;
   received_quantity: number;
+  part_number: string | null;
+  unit: string | null;
+  long_text: string | null;
 }
 
 export interface OrderLineInput {
@@ -42,13 +57,35 @@ export interface OrderLineInput {
   quantity: number;
   unit_price_net?: number;
   tax_rate?: number;
+  part_number?: string | null;
+  unit?: string | null;
+  long_text?: string | null;
 }
 
-export interface OrderInput {
-  supplier_id: number;
-  expected_date?: string | null;
-  notes?: string | null;
-  lines: OrderLineInput[];
+/** Kopfangaben einer Bestellung, die frei bearbeitet werden. */
+export const ORDER_HEADER_FIELDS = [
+  'expected_date',
+  'notes',
+  'quote_number',
+  'quote_date',
+  'quote_file',
+  'contact_person',
+  'our_customer_number',
+  'delivery_time',
+  'delivery_address',
+  'shipping_method',
+  'delivery_terms',
+  'payment_terms',
+] as const;
+export type OrderHeaderField = (typeof ORDER_HEADER_FIELDS)[number];
+
+export type OrderInput = { supplier_id: number; lines: OrderLineInput[] } & Partial<Record<OrderHeaderField, string | null>>;
+
+function headerValues(input: OrderInput): (string | null)[] {
+  return ORDER_HEADER_FIELDS.map((f) => {
+    const v = input[f];
+    return typeof v === 'string' && v.trim() ? v.trim() : null;
+  });
 }
 
 export interface OrderTotals {
@@ -117,16 +154,22 @@ function validateLines(db: DB, lines: OrderLineInput[]): Required<OrderLineInput
       quantity: qty,
       unit_price_net: Number(price),
       tax_rate: Number(l.tax_rate ?? article?.tax_rate ?? 19),
+      part_number: l.part_number?.trim() || article?.part_number || null,
+      unit: l.unit?.trim() || null,
+      long_text: l.long_text?.replace(/\s+$/, '') || null,
     };
   });
 }
 
 function insertLines(db: DB, orderId: number, lines: Required<OrderLineInput>[]): void {
   const stmt = db.prepare(
-    `INSERT INTO purchase_order_lines (order_id, position, article_id, description, quantity, unit_price_net, tax_rate)
-     VALUES (?, ?, ?, ?, ?, ?, ?)`,
+    `INSERT INTO purchase_order_lines (order_id, position, article_id, description, quantity, unit_price_net, tax_rate,
+       part_number, unit, long_text)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
   );
-  lines.forEach((l, i) => stmt.run(orderId, i + 1, l.article_id, l.description, l.quantity, l.unit_price_net, l.tax_rate));
+  lines.forEach((l, i) =>
+    stmt.run(orderId, i + 1, l.article_id, l.description, l.quantity, l.unit_price_net, l.tax_rate, l.part_number, l.unit, l.long_text),
+  );
 }
 
 export function createOrder(db: DB, input: OrderInput): OrderDetail {
@@ -135,8 +178,11 @@ export function createOrder(db: DB, input: OrderInput): OrderDetail {
   return db.transaction(() => {
     const number = nextOrderNumber(db);
     const info = db
-      .prepare(`INSERT INTO purchase_orders (number, supplier_id, expected_date, notes) VALUES (?, ?, ?, ?)`)
-      .run(number, input.supplier_id, input.expected_date ?? null, input.notes ?? null);
+      .prepare(
+        `INSERT INTO purchase_orders (number, supplier_id, ${ORDER_HEADER_FIELDS.join(', ')})
+         VALUES (?, ?, ${ORDER_HEADER_FIELDS.map(() => '?').join(', ')})`,
+      )
+      .run(number, input.supplier_id, ...headerValues(input));
     const id = Number(info.lastInsertRowid);
     insertLines(db, id, lines);
     logEvent(db, 'order.created', `Bestellung ${number} angelegt`, { id });
@@ -151,12 +197,45 @@ export function updateOrder(db: DB, id: number, input: OrderInput): OrderDetail 
   const lines = validateLines(db, input.lines);
   return db.transaction(() => {
     db.prepare(
-      `UPDATE purchase_orders SET supplier_id = ?, expected_date = ?, notes = ?, updated_at = datetime('now') WHERE id = ?`,
-    ).run(input.supplier_id, input.expected_date ?? null, input.notes ?? null, id);
+      `UPDATE purchase_orders SET supplier_id = ?, ${ORDER_HEADER_FIELDS.map((f) => `${f} = ?`).join(', ')},
+         updated_at = datetime('now') WHERE id = ?`,
+    ).run(input.supplier_id, ...headerValues(input), id);
     db.prepare('DELETE FROM purchase_order_lines WHERE order_id = ?').run(id);
     insertLines(db, id, lines);
     return getOrder(db, id);
   })();
+}
+
+/** Hängt das Angebot des Lieferanten an (auch an bereits ausgelöste Bestellungen). */
+export function attachQuote(db: DB, id: number, file: string, quoteNumber?: string | null, quoteDate?: string | null): OrderDetail {
+  const order = getOrderRow(db, id);
+  if (order.status === 'cancelled') throw new Error('Stornierte Bestellungen können nicht mehr geändert werden');
+  db.prepare(
+    `UPDATE purchase_orders SET quote_file = ?, quote_number = COALESCE(?, quote_number), quote_date = COALESCE(?, quote_date),
+       updated_at = datetime('now') WHERE id = ?`,
+  ).run(file, quoteNumber?.trim() || null, quoteDate || null, id);
+  return getOrder(db, id);
+}
+
+/**
+ * Vorschlagswerte für eine neue Bestellung bei diesem Lieferanten: aus der letzten Bestellung dort
+ * (unsere Kundennummer, Ansprechpartner, Konditionen), sonst aus den Standardwerten der Einstellungen.
+ */
+export function orderDefaults(db: DB, supplierId: number): Partial<Record<OrderHeaderField, string>> {
+  const last = db
+    .prepare(
+      `SELECT contact_person, our_customer_number, delivery_address, shipping_method, delivery_terms, payment_terms
+       FROM purchase_orders WHERE supplier_id = ? AND status != 'cancelled' ORDER BY id DESC LIMIT 1`,
+    )
+    .get(supplierId) as Partial<Record<OrderHeaderField, string | null>> | undefined;
+  const out: Partial<Record<OrderHeaderField, string>> = {};
+  for (const f of ['delivery_address', 'shipping_method', 'delivery_terms', 'payment_terms'] as const) {
+    const v = last?.[f] || getSetting(db, `order_default_${f}`);
+    if (v) out[f] = v;
+  }
+  if (last?.contact_person) out.contact_person = last.contact_person;
+  if (last?.our_customer_number) out.our_customer_number = last.our_customer_number;
+  return out;
 }
 
 export function deleteDraft(db: DB, id: number): void {

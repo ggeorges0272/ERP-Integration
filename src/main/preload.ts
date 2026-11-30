@@ -4,4 +4,9 @@ contextBridge.exposeInMainWorld('erp', {
   call: (method: string, ...args: unknown[]) => ipcRenderer.invoke('erp:call', method, args),
   saveOrderPdf: (orderId: number) => ipcRenderer.invoke('erp:saveOrderPdf', orderId),
   pickInvoiceFile: () => ipcRenderer.invoke('erp:pickInvoiceFile'),
+  pickQuoteFile: () => ipcRenderer.invoke('erp:pickQuoteFile'),
+  attachQuote: (orderId: number) => ipcRenderer.invoke('erp:attachQuote', orderId),
+  openDataFile: (file: string) => ipcRenderer.invoke('erp:openDataFile', file),
+  pickOrderLogo: () => ipcRenderer.invoke('erp:pickOrderLogo'),
+  clearOrderLogo: () => ipcRenderer.invoke('erp:clearOrderLogo'),
 });

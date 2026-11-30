@@ -1,6 +1,6 @@
 import { app, BrowserWindow, dialog, ipcMain, safeStorage, shell } from 'electron';
 import { copyFileSync, mkdirSync, writeFileSync } from 'node:fs';
-import { basename, join } from 'node:path';
+import { basename, join, resolve, sep } from 'node:path';
 import { getSetting, openDatabase, setSetting, DB } from '../core/db';
 import { ErpService, IPC_METHODS, TokenStore } from '../core/service';
 
@@ -116,6 +116,42 @@ app.whenReady().then(() => {
     copyFileSync(res.filePaths[0], target);
     return target;
   });
+
+  /** Datei wählen und als Kopie im Datenordner ablegen (Unterordner `sub`). */
+  const pickAndCopy = async (e: Electron.IpcMainInvokeEvent, title: string, sub: string, extensions: string[]) => {
+    const win = BrowserWindow.fromWebContents(e.sender) ?? undefined;
+    const res = await dialog.showOpenDialog(win!, { title, properties: ['openFile'], filters: [{ name: title, extensions }] });
+    if (res.canceled || !res.filePaths[0]) return null;
+    mkdirSync(join(dataDir, sub), { recursive: true });
+    const target = join(dataDir, sub, `${Date.now()}_${basename(res.filePaths[0])}`);
+    copyFileSync(res.filePaths[0], target);
+    return target;
+  };
+  const QUOTE_EXT = ['pdf', 'png', 'jpg', 'jpeg', 'docx', 'doc', 'xlsx', 'msg', 'eml'];
+
+  ipcMain.handle('erp:pickQuoteFile', (e) => pickAndCopy(e, 'Angebot des Lieferanten wählen', 'angebote', QUOTE_EXT));
+
+  ipcMain.handle('erp:attachQuote', async (e, orderId: number) => {
+    const file = await pickAndCopy(e, 'Angebot des Lieferanten wählen', 'angebote', QUOTE_EXT);
+    return file ? service.attachQuote(orderId, file) : null;
+  });
+
+  // Öffnet nur Dateien aus dem Datenordner (Angebote, Belege), nie beliebige Pfade aus der Oberfläche.
+  ipcMain.handle('erp:openDataFile', async (_e, file: string) => {
+    const full = resolve(String(file ?? ''));
+    const root = resolve(dataDir) + sep;
+    if (!full.startsWith(root)) throw new Error('Datei liegt nicht im Datenordner');
+    const err = await shell.openPath(full);
+    if (err) throw new Error(err);
+    return true;
+  });
+
+  ipcMain.handle('erp:pickOrderLogo', async (e) => {
+    const file = await pickAndCopy(e, 'Logo wählen', 'vorlage', ['png', 'jpg', 'jpeg']);
+    if (file) service.setOrderLogo(file);
+    return file;
+  });
+  ipcMain.handle('erp:clearOrderLogo', () => (service.setOrderLogo(null), true));
 
   createWindow();
   scheduleSync();
