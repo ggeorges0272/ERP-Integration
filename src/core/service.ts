@@ -273,7 +273,8 @@ export class ErpService {
     this.requireWrite();
     const message = await this.orderMessage(id, input);
     const config = mail.smtpConfig(this.db, this.options.smtpPassword?.get());
-    await (this.options.mailer ?? mail.nodemailerMailer)(config, message);
+    const result = await (this.options.mailer ?? mail.nodemailerMailer)(config, message);
+    mail.assertDelivered(message, result.rejected);
     mail.markOrderMailed(this.db, id, 'smtp', message.to);
     return this.getOrder(id);
   }

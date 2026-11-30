@@ -79,6 +79,14 @@ describe('Bestell-Mail', () => {
     await expect(svc.sendOrderMail(o.id, input)).rejects.toThrow(/SMTP-Server/);
     setSetting(db, 'smtp_host', 'smtp.example.de');
     setSetting(db, 'mail_bcc_self', '1');
+    // Lehnt der Server den Lieferanten ab (nur die Bcc-Kopie geht durch), gilt die Bestellung nicht als versendet.
+    const svc2 = new ErpService(db, { get: () => undefined, set: () => {} }, undefined, {
+      smtpPassword: { get: () => 'geheim', set: () => {} },
+      mailer: async () => ({ messageId: '2', rejected: ['INFO@vinyas.de'] }),
+    });
+    await expect(svc2.sendOrderMail(o.id, input)).rejects.toThrow(/info@vinyas.de abgelehnt/);
+    expect(getOrder(db, o.id).mailed_at).toBeNull();
+
     await svc.sendOrderMail(o.id, input);
     expect(sent[0].config).toEqual({ host: 'smtp.example.de', port: 587, secure: false, user: 'info@robo-tegg.de', password: 'geheim' });
     expect(sent[0].message).toMatchObject({ from: 'info@robo-tegg.de', to: ['info@vinyas.de'], bcc: ['info@robo-tegg.de'] });

@@ -45,7 +45,17 @@ export interface SmtpConfig {
 }
 
 /** Versandweg, damit Tests ohne Mailserver auskommen. */
-export type Mailer = (config: SmtpConfig, message: MailMessage) => Promise<{ messageId?: string }>;
+/** rejected: Adressen, die der SMTP-Server abgelehnt hat (nodemailer meldet Erfolg, sobald eine Adresse angenommen wurde). */
+export type Mailer = (config: SmtpConfig, message: MailMessage) => Promise<{ messageId?: string; rejected?: string[] }>;
+
+/** Wirft, wenn der Server eine Empfänger-Adresse (An/Cc) abgelehnt hat – dann gilt die Bestellung nicht als versendet. */
+export function assertDelivered(message: MailMessage, rejected: string[] = []): void {
+  const lower = new Set(rejected.map((a) => a.toLowerCase()));
+  const failed = [...message.to, ...message.cc].filter((a) => lower.has(a.toLowerCase()));
+  if (failed.length) {
+    throw new Error(`Der Mailserver hat ${failed.join(', ')} abgelehnt – die Bestellung wurde nicht als versendet vermerkt. Bitte Adresse prüfen.`);
+  }
+}
 
 const EMAIL = /^[^\s@<>,;]+@[^\s@<>,;]+\.[^\s@<>,;]+$/;
 
@@ -229,7 +239,8 @@ export const nodemailerMailer: Mailer = async (config, message) => {
     text: message.text,
     attachments: message.attachments,
   });
-  return { messageId: info.messageId };
+  const rejected = (info.rejected ?? []).map((r: string | { address: string }) => (typeof r === 'string' ? r : r.address));
+  return { messageId: info.messageId, rejected };
 };
 
 /** Vermerkt den Versand an der Bestellung (gesendet bzw. als Entwurf geöffnet). */
