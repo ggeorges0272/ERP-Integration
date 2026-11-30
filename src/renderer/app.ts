@@ -6,7 +6,8 @@ interface ErpBridge {
   saveOrderPdf(orderId: number): Promise<string | null>;
   pickInvoiceFile(): Promise<string | null>;
 }
-const erp = (window as unknown as { erp: ErpBridge }).erp;
+// Nicht "erp" nennen: contextBridge legt window.erp als globale Bindung an.
+const api = (window as unknown as { erp: ErpBridge }).erp;
 
 // ---------------------------------------------------------------------------
 // Hilfsfunktionen
@@ -107,7 +108,7 @@ function buildNav() {
 }
 
 async function refreshFooter() {
-  const [sync, lic] = await Promise.all([erp.call('syncStatus'), erp.call('licenseStatus')]);
+  const [sync, lic] = await Promise.all([api.call('syncStatus'), api.call('licenseStatus')]);
   const s = document.getElementById('sync-status')!;
   s.textContent = sync.running
     ? 'Synchronisiere …'
@@ -128,10 +129,10 @@ async function refreshFooter() {
 
 async function dashboardView() {
   const [orders, low, sync, settings] = await Promise.all([
-    erp.call<any[]>('listOrders'),
-    erp.call<any[]>('articlesBelowMinStock'),
-    erp.call('syncStatus'),
-    erp.call('getSettings'),
+    api.call<any[]>('listOrders'),
+    api.call<any[]>('articlesBelowMinStock'),
+    api.call('syncStatus'),
+    api.call('getSettings'),
   ]);
   const open = orders.filter((o) => o.status === 'ordered' || o.status === 'partially_received');
   const stat = (value: string | number, label: string) => h('div', { class: 'card stat' }, h('div', { class: 'value' }, value), h('div', { class: 'label' }, label));
@@ -173,13 +174,13 @@ function ordersTable(orders: any[]) {
 }
 
 async function ordersView() {
-  const orders = await erp.call<any[]>('listOrders');
+  const orders = await api.call<any[]>('listOrders');
   const filter = h('select', {},
     h('option', { value: '' }, 'Alle Status'),
     Object.entries(STATUS).slice(0, 5).map(([k, v]) => h('option', { value: k }, v)));
   const tableBox = h('div', {}, ordersTable(orders));
   filter.addEventListener('change', async () => {
-    const list = await erp.call<any[]>('listOrders', filter.value ? { status: filter.value } : {});
+    const list = await api.call<any[]>('listOrders', filter.value ? { status: filter.value } : {});
     tableBox.replaceChildren(ordersTable(list));
   });
   return h('div', {},
@@ -189,8 +190,8 @@ async function ordersView() {
 }
 
 async function orderDetailView(id: number | null) {
-  const [suppliers, articles] = await Promise.all([erp.call<any[]>('listSuppliers'), erp.call<any[]>('listArticles')]);
-  const order = id ? await erp.call('getOrder', id) : null;
+  const [suppliers, articles] = await Promise.all([api.call<any[]>('listSuppliers'), api.call<any[]>('listArticles')]);
+  const order = id ? await api.call('getOrder', id) : null;
   if (!order || order.status === 'draft') return orderEditor(order, suppliers, articles);
   return orderReadonly(order);
 }
@@ -261,7 +262,7 @@ function orderEditor(order: any | null, suppliers: any[], articles: any[]) {
     })),
   });
   const save = async () => {
-    const r = await run(() => (order ? erp.call('updateOrder', order.id, collect()) : erp.call('createOrder', collect())), 'Gespeichert');
+    const r = await run(() => (order ? api.call('updateOrder', order.id, collect()) : api.call('createOrder', collect())), 'Gespeichert');
     return r as any;
   };
 
@@ -278,12 +279,12 @@ function orderEditor(order: any | null, suppliers: any[], articles: any[]) {
       h('button', { onclick: async () => {
         const r = await save();
         if (!r) return;
-        const placed = await run(() => erp.call('placeOrder', r.id), 'Bestellung ausgelöst');
-        if (placed) { await run(() => erp.saveOrderPdf(r.id)); go('order', r.id); }
+        const placed = await run(() => api.call('placeOrder', r.id), 'Bestellung ausgelöst');
+        if (placed) { await run(() => api.saveOrderPdf(r.id)); go('order', r.id); }
       } }, 'Speichern & bestellen (PDF)'),
       h('div', { class: 'spacer' }),
       order && h('button', { class: 'danger', onclick: async () => {
-        if (await run(() => erp.call('deleteDraft', order.id), 'Entwurf gelöscht') !== undefined) go('orders');
+        if (await run(() => api.call('deleteDraft', order.id), 'Entwurf gelöscht') !== undefined) go('orders');
       } }, 'Entwurf löschen'),
       h('button', { class: 'secondary', onclick: () => go('orders') }, 'Zurück')));
 }
@@ -310,7 +311,7 @@ function orderReadonly(o: any) {
     return h('div', { class: 'card' }, h('h2', { class: 'mt0' }, 'Wareneingang buchen'),
       h('div', { class: 'form' }, field('Eingangsdatum', date), field('Lieferschein', note)),
       h('div', { class: 'toolbar mt' }, h('button', { onclick: async () => {
-        const r = await run(() => erp.call('receiveGoods', {
+        const r = await run(() => api.call('receiveGoods', {
           order_id: o.id, receipt_date: date.value, delivery_note: note.value || null,
           lines: [...receiptInputs.entries()].map(([id, i]) => ({ order_line_id: id, quantity: Number(i.value || 0) })),
         }), 'Wareneingang gebucht, Bestand aktualisiert');
@@ -328,10 +329,10 @@ function orderReadonly(o: any) {
       h('p', { class: 'muted small' }, `Beträge werden aus der Bestellung übernommen (${eur(o.totals.net)} netto) und als Beleg an SevDesk übertragen.`),
       h('div', { class: 'form' }, field('Rechnungsnummer', nr), field('Rechnungsdatum', date), field('Fällig am', due)),
       h('div', { class: 'toolbar mt' },
-        h('button', { class: 'secondary', onclick: async () => { filePath = await erp.pickInvoiceFile(); fileLabel.textContent = filePath ? filePath.split(/[\\/]/).pop()! : 'keine Datei'; } }, 'Rechnungs-PDF anhängen'),
+        h('button', { class: 'secondary', onclick: async () => { filePath = await api.pickInvoiceFile(); fileLabel.textContent = filePath ? filePath.split(/[\\/]/).pop()! : 'keine Datei'; } }, 'Rechnungs-PDF anhängen'),
         fileLabel, h('div', { class: 'spacer' }),
         h('button', { onclick: async () => {
-          const r = await run(() => erp.call('recordInvoice', { order_id: o.id, invoice_number: nr.value, invoice_date: date.value, due_date: due.value || null, file_path: filePath }),
+          const r = await run(() => api.call('recordInvoice', { order_id: o.id, invoice_number: nr.value, invoice_date: date.value, due_date: due.value || null, file_path: filePath }),
             'Rechnung erfasst, Übertragung an SevDesk läuft');
           if (r) go('order', o.id);
         } }, 'Rechnung erfassen')));
@@ -339,8 +340,8 @@ function orderReadonly(o: any) {
 
   return h('div', {},
     h('div', { class: 'toolbar' }, h('h1', { class: 'm0' }, `Bestellung ${o.number}`), badge(o.status), h('div', { class: 'spacer' }),
-      h('button', { class: 'secondary', onclick: () => run(() => erp.saveOrderPdf(o.id)) }, 'PDF speichern'),
-      o.status === 'ordered' && h('button', { class: 'danger', onclick: async () => { if (await run(() => erp.call('cancelOrder', o.id), 'Storniert')) go('order', o.id); } }, 'Stornieren'),
+      h('button', { class: 'secondary', onclick: () => run(() => api.saveOrderPdf(o.id)) }, 'PDF speichern'),
+      o.status === 'ordered' && h('button', { class: 'danger', onclick: async () => { if (await run(() => api.call('cancelOrder', o.id), 'Storniert')) go('order', o.id); } }, 'Stornieren'),
       h('button', { class: 'secondary', onclick: () => go('orders') }, 'Zurück')),
     h('div', { class: 'card grid' },
       h('div', {}, h('div', { class: 'muted small' }, 'Lieferant'), o.supplier.name),
@@ -361,7 +362,7 @@ function orderReadonly(o: any) {
 // ---------------------------------------------------------------------------
 
 async function invoicesView() {
-  const [list, suppliers] = await Promise.all([erp.call<any[]>('listInvoices'), erp.call<any[]>('listSuppliers')]);
+  const [list, suppliers] = await Promise.all([api.call<any[]>('listInvoices'), api.call<any[]>('listSuppliers')]);
   const form = h('div', { class: 'card form' },
     field('Lieferant', h('select', { name: 'supplier_id' }, suppliers.map((s) => h('option', { value: s.id }, s.name)))),
     field('Rechnungsnummer', h('input', { name: 'invoice_number' })),
@@ -374,7 +375,7 @@ async function invoicesView() {
     h('p', { class: 'muted' }, 'Rechnungen zu Bestellungen erfasst du direkt in der Bestellung. Hier kannst du Rechnungen ohne Bestellung erfassen.'),
     suppliers.length ? h('div', {}, form, h('div', { class: 'toolbar' }, h('button', { onclick: async () => {
       const f = readForm(form);
-      const r = await run(() => erp.call('recordInvoice', { supplier_id: Number(f.supplier_id), invoice_number: f.invoice_number,
+      const r = await run(() => api.call('recordInvoice', { supplier_id: Number(f.supplier_id), invoice_number: f.invoice_number,
         invoice_date: f.invoice_date, due_date: f.due_date || null, positions: [{ net: Number(f.net), taxRate: Number(f.tax) }] }), 'Rechnung erfasst');
       if (r) go('invoices');
     } }, 'Rechnung erfassen'))) : null,
@@ -385,10 +386,10 @@ async function invoicesView() {
         h('td', {}, badge(i.status), i.error ? h('div', { class: 'error small' }, i.error) : null,
           i.status === 'unclear' && h('div', { class: 'toolbar mt' },
             h('button', { class: 'secondary small-btn', onclick: async () => {
-              if (await run(() => erp.call('resolveUnclearInvoice', i.id, true), 'Als übertragen markiert')) go('invoices');
+              if (await run(() => api.call('resolveUnclearInvoice', i.id, true), 'Als übertragen markiert')) go('invoices');
             } }, 'Ist in SevDesk vorhanden'),
             h('button', { class: 'secondary small-btn', onclick: async () => {
-              if (await run(() => erp.call('resolveUnclearInvoice', i.id, false), 'Wird erneut gesendet')) go('invoices');
+              if (await run(() => api.call('resolveUnclearInvoice', i.id, false), 'Wird erneut gesendet')) go('invoices');
             } }, 'Fehlt – erneut senden'))))))) : h('p', { class: 'muted' }, 'Noch keine Rechnungen erfasst.'));
 }
 
@@ -397,7 +398,7 @@ async function invoicesView() {
 // ---------------------------------------------------------------------------
 
 async function articlesView() {
-  const articles = await erp.call<any[]>('listArticles');
+  const articles = await api.call<any[]>('listArticles');
   const form = h('div', { class: 'card form' },
     field('Bezeichnung', h('input', { name: 'name' })), field('Artikelnummer', h('input', { name: 'part_number' })),
     field('EK netto', h('input', { name: 'purchase_price', type: 'number', step: '0.01' })),
@@ -406,7 +407,7 @@ async function articlesView() {
     field('Mindestbestand', h('input', { name: 'min_stock', type: 'number', step: 'any' })));
   const saveBtn = h('button', { onclick: async () => {
     const f = readForm(form);
-    const r = await run(() => erp.call('createArticle', { name: f.name, part_number: f.part_number || null,
+    const r = await run(() => api.call('createArticle', { name: f.name, part_number: f.part_number || null,
       purchase_price: Number(f.purchase_price || 0), sale_price_net: f.sale_price_net ? Number(f.sale_price_net) : null,
       tax_rate: Number(f.tax_rate || 19), min_stock: f.min_stock ? Number(f.min_stock) : null }), 'Artikel angelegt, wird in SevDesk angelegt');
     if (r) go('articles');
@@ -421,7 +422,7 @@ async function articlesView() {
         h('th', {}, 'Mindestbestand'), h('th', {}, 'Korrektur'), h('th', {}, 'SevDesk'))),
       h('tbody', {}, articles.map((a) => {
         const min = h('input', { type: 'number', step: 'any', value: a.min_stock ?? '', class: 'w90' });
-        min.addEventListener('change', () => run(() => erp.call('updateArticle', a.id, { min_stock: min.value === '' ? null : Number(min.value) }), 'Mindestbestand gespeichert'));
+        min.addEventListener('change', () => run(() => api.call('updateArticle', a.id, { min_stock: min.value === '' ? null : Number(min.value) }), 'Mindestbestand gespeichert'));
         const delta = h('input', { type: 'number', step: 'any', placeholder: '±', class: 'w70' });
         const reason = h('input', { placeholder: 'Grund', class: 'w110' });
         return h('tr', {}, h('td', {}, a.part_number ?? ''), h('td', {}, a.name), h('td', { class: 'num' }, eur(a.purchase_price)),
@@ -429,7 +430,7 @@ async function articlesView() {
           h('td', {}, delta, ' ', reason, ' ', h('button', { class: 'secondary small-btn', onclick: async () => {
             const d = Number(delta.value);
             if (!d) return;
-            if (await run(() => erp.call('adjustStock', a.id, d, reason.value || 'Korrektur'), 'Bestand korrigiert') !== undefined) go('articles');
+            if (await run(() => api.call('adjustStock', a.id, d, reason.value || 'Korrektur'), 'Bestand korrigiert') !== undefined) go('articles');
           } }, 'Buchen')),
           h('td', {}, a.sevdesk_id ? h('span', { class: 'badge done' }, 'verbunden') : badge('pending')));
       }))) : h('p', { class: 'muted' }, 'Noch keine Artikel. Synchronisiere mit SevDesk oder lege einen an.'));
@@ -440,7 +441,7 @@ async function articlesView() {
 // ---------------------------------------------------------------------------
 
 async function suppliersView() {
-  const list = await erp.call<any[]>('listSuppliers');
+  const list = await api.call<any[]>('listSuppliers');
   const form = h('div', { class: 'card form' },
     field('Name', h('input', { name: 'name' })), field('Kundennr. beim Lieferanten', h('input', { name: 'customer_number' })),
     field('E-Mail für Bestellungen', h('input', { name: 'email', type: 'email' })), field('Straße', h('input', { name: 'street' })),
@@ -450,7 +451,7 @@ async function suppliersView() {
     h('p', { class: 'muted' }, 'Lieferanten kommen aus SevDesk (Kategorie „Lieferant“). Neue Lieferanten werden auch in SevDesk angelegt. Adresse und E-Mail werden für das Bestell-PDF genutzt.'),
     form,
     h('div', { class: 'toolbar' }, h('button', { onclick: async () => {
-      if (await run(() => erp.call('createSupplier', readForm(form)), 'Lieferant angelegt')) go('suppliers');
+      if (await run(() => api.call('createSupplier', readForm(form)), 'Lieferant angelegt')) go('suppliers');
     } }, 'Lieferant anlegen')),
     list.length ? h('table', {},
       h('thead', {}, h('tr', {}, h('th', {}, 'Name'), h('th', {}, 'Adresse'), h('th', {}, 'E-Mail'), h('th', {}, 'SevDesk'), h('th', {}))),
@@ -466,7 +467,7 @@ function editSupplier(s: any) {
     field('Land', h('input', { name: 'country', value: s.country ?? '' })));
   document.getElementById('main')!.replaceChildren(h('div', {}, h('h1', {}, s.name), form,
     h('div', { class: 'toolbar' },
-      h('button', { onclick: async () => { if (await run(() => erp.call('updateSupplier', s.id, readForm(form)), 'Gespeichert')) go('suppliers'); } }, 'Speichern'),
+      h('button', { onclick: async () => { if (await run(() => api.call('updateSupplier', s.id, readForm(form)), 'Gespeichert')) go('suppliers'); } }, 'Speichern'),
       h('button', { class: 'secondary', onclick: () => go('suppliers') }, 'Zurück'))));
 }
 
@@ -479,15 +480,15 @@ const OUTBOX_LABEL: Record<string, string> = {
 };
 
 async function syncView() {
-  const [status, outbox, events] = await Promise.all([erp.call('syncStatus'), erp.call<any[]>('outbox'), erp.call<any[]>('recentEvents')]);
+  const [status, outbox, events] = await Promise.all([api.call('syncStatus'), api.call<any[]>('outbox'), api.call<any[]>('recentEvents')]);
   return h('div', {},
     h('h1', {}, 'Synchronisation'),
     h('div', { class: 'card' },
       h('p', {}, status.lastResult ?? 'Noch kein Abgleich in dieser Sitzung.'),
       status.lastError && h('p', { class: 'error' }, status.lastError),
       h('div', { class: 'toolbar' },
-        h('button', { onclick: async () => { await run(() => erp.call('syncNow')); go('sync'); } }, 'Jetzt synchronisieren'),
-        status.failed > 0 && h('button', { class: 'secondary', onclick: async () => { await run(() => erp.call('retryFailed'), 'Fehlgeschlagene Vorgänge neu eingereiht'); go('sync'); } }, 'Fehlgeschlagene erneut versuchen'))),
+        h('button', { onclick: async () => { await run(() => api.call('syncNow')); go('sync'); } }, 'Jetzt synchronisieren'),
+        status.failed > 0 && h('button', { class: 'secondary', onclick: async () => { await run(() => api.call('retryFailed'), 'Fehlgeschlagene Vorgänge neu eingereiht'); go('sync'); } }, 'Fehlgeschlagene erneut versuchen'))),
     h('h2', {}, 'Warteschlange Richtung SevDesk'),
     outbox.length ? h('table', {},
       h('thead', {}, h('tr', {}, h('th', {}, 'Vorgang'), h('th', {}, 'Status'), h('th', { class: 'num' }, 'Versuche'), h('th', {}, 'Letzter Fehler'))),
@@ -502,7 +503,7 @@ async function syncView() {
 // ---------------------------------------------------------------------------
 
 async function settingsView() {
-  const [s, lic] = await Promise.all([erp.call('getSettings'), erp.call('licenseStatus')]);
+  const [s, lic] = await Promise.all([api.call('getSettings'), api.call('licenseStatus')]);
   const token = h('input', { type: 'password', placeholder: s.hasToken ? '•••••••• (hinterlegt)' : 'API-Token aus SevDesk' });
   const inp = (name: string, extra: Record<string, any> = {}) => h('input', { name, value: s[name] ?? '', ...extra });
   const company = h('div', { class: 'form' },
@@ -523,18 +524,18 @@ async function settingsView() {
       field('API-Token', token),
       h('div', { class: 'toolbar mt' },
         h('button', { onclick: async () => {
-          if (token.value) await run(() => erp.call('setToken', token.value));
-          const r = await run(() => erp.call('testConnection'));
-          if (r) { toast(`Verbindung ok (Buchhaltung ${r.bookkeepingVersion})`); await run(() => erp.call('syncNow')); refreshFooter(); }
+          if (token.value) await run(() => api.call('setToken', token.value));
+          const r = await run(() => api.call('testConnection'));
+          if (r) { toast(`Verbindung ok (Buchhaltung ${r.bookkeepingVersion})`); await run(() => api.call('syncNow')); refreshFooter(); }
         } }, 'Speichern & Verbindung testen'))),
     h('div', { class: 'card' }, h('h2', { class: 'mt0' }, 'Firmendaten für Bestellungen'), company),
     h('div', { class: 'card' }, h('h2', { class: 'mt0' }, 'Buchhaltung & Abgleich'), tech),
-    h('div', { class: 'toolbar' }, h('button', { onclick: () => run(() => erp.call('saveSettings', { ...readForm(company), ...readForm(tech) }), 'Einstellungen gespeichert') }, 'Einstellungen speichern')),
+    h('div', { class: 'toolbar' }, h('button', { onclick: () => run(() => api.call('saveSettings', { ...readForm(company), ...readForm(tech) }), 'Einstellungen gespeichert') }, 'Einstellungen speichern')),
     h('div', { class: 'card' }, h('h2', { class: 'mt0' }, 'Lizenz'),
       h('p', {}, lic.message),
       field('Lizenzschlüssel', licKey),
       h('div', { class: 'toolbar mt' }, h('button', { onclick: async () => {
-        if (await run(() => erp.call('activateLicense', licKey.value), 'Lizenz aktiviert')) { refreshFooter(); go('settings'); }
+        if (await run(() => api.call('activateLicense', licKey.value), 'Lizenz aktiviert')) { refreshFooter(); go('settings'); }
       } }, 'Lizenz aktivieren'))));
 }
 
@@ -546,7 +547,7 @@ buildNav();
 document.getElementById('sync-btn')!.addEventListener('click', async () => {
   const btn = document.getElementById('sync-btn') as HTMLButtonElement;
   btn.disabled = true;
-  await run(() => erp.call('syncNow'));
+  await run(() => api.call('syncNow'));
   btn.disabled = false;
   await refreshFooter();
   go(current === 'order' ? 'orders' : current);
