@@ -27,6 +27,17 @@ export class FakeSevdesk {
   breakBodyOnce = new Set<string>();
   /** POST-Pfade, die anlegen, deren Antwort aber verloren geht (einmalig). */
   loseCreateResponse = new Set<string>();
+  categories = [
+    { id: '2', name: 'Lieferant' },
+    { id: '3', name: 'Kunde' },
+    { id: '4', name: 'Partner' },
+    { id: '28', name: 'Interessent' },
+  ];
+  failCategories = false;
+  addresses: any[] = [];
+  communicationWays: any[] = [];
+  failDetails = false;
+  failCountries = false;
   private nextId = 1000;
 
   fetch: FetchLike = async (url, init) => {
@@ -53,6 +64,18 @@ export class FakeSevdesk {
     };
 
     if (method === 'GET' && path === '/Tools/bookkeepingSystemVersion') return json({ objects: { version: this.version } });
+    if (method === 'GET' && (path === '/ContactAddress' || path === '/CommunicationWay')) {
+      if (this.failDetails) return json({ error: { message: 'kaputt' } }, 500);
+      return page(path === '/ContactAddress' ? this.addresses : this.communicationWays);
+    }
+    if (method === 'GET' && path === '/StaticCountry') {
+      if (this.failCountries) return json({ error: { message: 'kaputt' } }, 500);
+      return page([{ id: '1', name: 'Deutschland' }, { id: '2', name: 'Österreich' }]);
+    }
+    if (method === 'GET' && path === '/Category') {
+      if (this.failCategories) return json({ error: { message: 'kaputt' } }, 500);
+      return page(this.categories.filter(() => u.searchParams.get('objectType') === 'Contact'));
+    }
     if (method === 'GET' && path === '/Contact') {
       const cat = u.searchParams.get('category[id]');
       return page(this.contacts.filter((c) => !cat || String(c.category?.id) === cat));

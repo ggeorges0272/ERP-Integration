@@ -140,3 +140,38 @@ export function articlesBelowMinStock(db: DB): Article[] {
          AND min_stock IS NOT NULL AND stock < min_stock ORDER BY name`)
     .all() as Article[];
 }
+
+export interface Contact {
+  id: number;
+  sevdesk_id: string;
+  name: string;
+  customer_number: string | null;
+  category_id: string | null;
+  category_name: string | null;
+  is_person: number;
+  parent_sevdesk_id: string | null;
+  street: string | null;
+  zip: string | null;
+  city: string | null;
+  country: string | null;
+  email: string | null;
+  phone: string | null;
+  mobile: string | null;
+  website: string | null;
+  vat_number: string | null;
+  tax_number: string | null;
+  /** Name der Organisation, falls der Kontakt dort Ansprechpartner ist. */
+  parent_name: string | null;
+  deleted_in_sevdesk: number;
+}
+
+/** Alle Kontakte aus SevDesk (ohne gelöschte), sortiert nach Name. */
+export function listContacts(db: DB): Contact[] {
+  return db
+    .prepare(
+      `SELECT c.*, p.name AS parent_name FROM contacts c
+       LEFT JOIN contacts p ON p.sevdesk_id = c.parent_sevdesk_id
+       WHERE c.deleted_in_sevdesk = 0 ORDER BY c.name COLLATE NOCASE`,
+    )
+    .all() as Contact[];
+}

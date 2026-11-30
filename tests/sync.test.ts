@@ -1,6 +1,14 @@
 import { describe, expect, it, beforeEach } from 'vitest';
 import { openDatabase, DB, setSetting } from '../src/core/db';
-import { createArticle, createSupplier, getArticle, getSupplier, listArticles, listSuppliers } from '../src/core/masterdata';
+import {
+  createArticle,
+  createSupplier,
+  getArticle,
+  getSupplier,
+  listArticles,
+  listContacts,
+  listSuppliers,
+} from '../src/core/masterdata';
 import { createOrder, getInvoice, placeOrder, receiveGoods, recordSupplierInvoice } from '../src/core/purchasing';
 import { outboxSummary, retryFailed } from '../src/core/outbox';
 import { pullFromSevdesk, pushToSevdesk, resolveUnclearInvoice } from '../src/core/sync';
@@ -26,7 +34,11 @@ describe('Abgleich aus SevDesk (Pull)', () => {
     fake.addPart({ id: '50', name: 'Schraube', partNumber: 'S-1', stock: '100', pricePurchase: '0.10' });
 
     const r = await pullFromSevdesk(db, client);
-    expect(r).toEqual({ suppliers: { created: 1, updated: 0, removed: 0 }, articles: { created: 1, updated: 0, removed: 0 } });
+    expect(r).toEqual({
+      suppliers: { created: 1, updated: 0, removed: 0 },
+      articles: { created: 1, updated: 0, removed: 0 },
+      contacts: 2,
+    });
     expect(listSuppliers(db)[0].customer_number).toBeNull(); // SevDesk-Kundennr. ≠ unsere Kundennr. beim Lieferanten
     expect(listSuppliers(db).map((s) => s.name)).toEqual(['Lieferant A']);
     expect(listArticles(db)[0]).toMatchObject({ sevdesk_id: '50', stock: 100, purchase_price: 0.1, sev_client_id: '42' });
@@ -82,6 +94,82 @@ describe('Abgleich aus SevDesk (Pull)', () => {
     await pullFromSevdesk(db, client);
     expect(byName('Testschraube').deleted_in_sevdesk).toBe(0);
     expect(listSuppliers(db)[0].deleted_in_sevdesk).toBe(0);
+  });
+
+  it('spiegelt alle Kontakte mit Kategorie und Ansprechpartnern', async () => {
+    fake.contacts.push({ id: '1', name: 'Holz GmbH', category: { id: '2' } });
+    fake.contacts.push({ id: '2', name: 'Kunde AG', customerNumber: '1001', category: { id: '3' } });
+    fake.contacts.push({ id: '3', surename: 'Erika', familyname: 'Muster', category: { id: '3' }, parent: { id: '2' } });
+    fake.contacts.push({ id: '4', name: 'Partner KG', category: { id: '4' } });
+    fake.contacts.push({ id: '5', name: 'Vielleicht GmbH', category: { id: '28' } });
+    fake.contacts.push({ id: '6', name: 'Eigene Kat', category: { id: '99' } });
+    fake.categories.push({ id: '99', name: 'Behörde' });
+
+    const r = await pullFromSevdesk(db, client);
+    expect(r.contacts).toBe(6);
+    expect(listSuppliers(db).map((s) => s.name)).toEqual(['Holz GmbH']);
+    const byName = Object.fromEntries(listContacts(db).map((c) => [c.name, c]));
+    expect(byName['Kunde AG']).toMatchObject({ category_name: 'Kunde', customer_number: '1001', is_person: 0 });
+    expect(byName['Erika Muster']).toMatchObject({ category_name: 'Kunde', is_person: 1, parent_name: 'Kunde AG' });
+    expect(byName['Partner KG'].category_name).toBe('Partner');
+    expect(byName['Vielleicht GmbH'].category_name).toBe('Interessent');
+    expect(byName['Eigene Kat'].category_name).toBe('Behörde');
+
+    // Kategorie gewechselt und Kontakt gelöscht
+    fake.contacts[1].category = { id: '4' };
+    fake.contacts.splice(4, 1);
+    fake.failCategories = true; // Kategorienamen nicht abrufbar: Abgleich läuft trotzdem
+    await pullFromSevdesk(db, client);
+    const names = listContacts(db).map((c) => c.name);
+    expect(names).not.toContain('Vielleicht GmbH');
+    expect(listContacts(db).find((c) => c.name === 'Kunde AG')!.category_name).toBe('Partner');
+    expect(listContacts(db).find((c) => c.name === 'Eigene Kat')!.category_name).toBe('Kategorie 99');
+  });
+
+  it('liest Kategorienamen über mehrere Seiten', async () => {
+    for (let i = 0; i < 150; i++) fake.categories.push({ id: String(1000 + i), name: `Eigene ${i}` });
+    fake.contacts.push({ id: '1', name: 'Spät', category: { id: '1149' } });
+    await pullFromSevdesk(db, client);
+    expect(listContacts(db)[0].category_name).toBe('Eigene 149');
+  });
+
+  it('übernimmt Adresse, E-Mail, Telefon, Web und Steuernummern', async () => {
+    fake.contacts.push({ id: '1', name: 'Holz GmbH', category: { id: '2' }, vatNumber: 'DE123456789', taxNumber: '12/345/67890' });
+    fake.contacts.push({ id: '2', name: 'Kunde AG', category: { id: '3' } });
+    fake.addresses.push({ id: '20', contact: { id: '1' }, street: 'Waldweg 1', zip: '12345', city: 'Berlin', country: { id: '1' } });
+    fake.addresses.push({ id: '21', contact: { id: '1' }, street: 'Lager 9', zip: '99999', city: 'Hamburg', country: { id: '1' } });
+    fake.addresses.push({ id: '22', contact: { id: '2' }, street: 'Ring 3', zip: '1010', city: 'Wien', country: { id: '2' } });
+    fake.communicationWays.push(
+      { id: '30', contact: { id: '1' }, type: 'EMAIL', value: 'info@holz.de', main: '0' },
+      { id: '31', contact: { id: '1' }, type: 'EMAIL', value: 'bestellung@holz.de', main: '1' },
+      { id: '32', contact: { id: '1' }, type: 'PHONE', value: '030 123', main: '0' },
+      { id: '33', contact: { id: '1' }, type: 'WEB', value: 'holz.de', main: '0' },
+      { id: '34', contact: { id: '2' }, type: 'MOBILE', value: '0170 1', main: '1' },
+    );
+
+    await pullFromSevdesk(db, client);
+    const holz = listContacts(db).find((c) => c.name === 'Holz GmbH')!;
+    expect(holz).toMatchObject({
+      street: 'Waldweg 1', zip: '12345', city: 'Berlin', country: 'Deutschland', email: 'bestellung@holz.de',
+      phone: '030 123', website: 'holz.de', vat_number: 'DE123456789', tax_number: '12/345/67890',
+    });
+    expect(listContacts(db).find((c) => c.name === 'Kunde AG')).toMatchObject({ city: 'Wien', country: 'Österreich', mobile: '0170 1' });
+    expect(listSuppliers(db)[0]).toMatchObject({ street: 'Waldweg 1', zip: '12345', city: 'Berlin', country: 'Deutschland', email: 'bestellung@holz.de' });
+
+    // Ländernamen nicht abrufbar: gespeichertes Land bleibt, Rest wird aktualisiert
+    fake.failCountries = true;
+    fake.addresses[0].street = 'Waldweg 2';
+    await pullFromSevdesk(db, client);
+    expect(listContacts(db).find((c) => c.name === 'Holz GmbH')).toMatchObject({ street: 'Waldweg 2', country: 'Deutschland' });
+    expect(listSuppliers(db)[0]).toMatchObject({ street: 'Waldweg 2', country: 'Deutschland' });
+    fake.failCountries = false;
+
+    // Abruf der Details scheitert: gespeicherte Werte bleiben, Abgleich läuft weiter
+    fake.failDetails = true;
+    fake.contacts[0].name = 'Holz GmbH & Co. KG';
+    await pullFromSevdesk(db, client);
+    expect(listContacts(db).find((c) => c.name === 'Holz GmbH & Co. KG')!.email).toBe('bestellung@holz.de');
+    expect(listSuppliers(db)[0].street).toBe('Waldweg 2');
   });
 
   it('markiert nichts als gelöscht, wenn der Abruf fehlschlägt', async () => {

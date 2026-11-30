@@ -146,6 +146,31 @@ const MIGRATIONS: string[] = [
   ALTER TABLE suppliers ADD COLUMN deleted_in_sevdesk INTEGER NOT NULL DEFAULT 0;
   ALTER TABLE articles ADD COLUMN deleted_in_sevdesk INTEGER NOT NULL DEFAULT 0;
   `,
+  // 4: alle SevDesk-Kontakte (Kunden, Partner, Interessenten …) als reine Lesekopie.
+  `
+  CREATE TABLE contacts (
+    id INTEGER PRIMARY KEY,
+    sevdesk_id TEXT NOT NULL UNIQUE,
+    name TEXT NOT NULL,
+    customer_number TEXT,
+    category_id TEXT,
+    category_name TEXT,
+    is_person INTEGER NOT NULL DEFAULT 0,
+    parent_sevdesk_id TEXT,
+    street TEXT,
+    zip TEXT,
+    city TEXT,
+    country TEXT,
+    email TEXT,
+    phone TEXT,
+    mobile TEXT,
+    website TEXT,
+    vat_number TEXT,
+    tax_number TEXT,
+    deleted_in_sevdesk INTEGER NOT NULL DEFAULT 0,
+    updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+  );
+  `,
 ];
 
 export function openDatabase(file: string): DB {
