@@ -1,6 +1,7 @@
 import { DB, getSetting, setSetting } from './db';
 import * as md from './masterdata';
 import * as po from './purchasing';
+import * as pj from './projects';
 import { outboxSummary, retryFailed } from './outbox';
 import {
   companyKeysFromSevdesk,
@@ -208,6 +209,24 @@ export class ErpService {
   }
 
   orderDefaults = (supplierId: number) => po.orderDefaults(this.db, supplierId);
+
+  // --- Projekte -----------------------------------------------------------------
+  listProjects = (filter?: { status?: pj.ProjectStatus }) => pj.listProjects(this.db, filter);
+  getProject = (id: number) => pj.getProject(this.db, id);
+  createProject = (input: pj.ProjectInput) => (this.requireWrite(), pj.createProject(this.db, input));
+  updateProject = (id: number, input: pj.ProjectInput) => pj.updateProject(this.db, id, input);
+  setProjectStatus = (id: number, status: pj.ProjectStatus) => pj.setProjectStatus(this.db, id, status);
+  deleteProject = (id: number) => (pj.deleteProject(this.db, id), true);
+  setOrderProject = (orderId: number, projectId: number | null) => (pj.setOrderProject(this.db, orderId, projectId), true);
+  setInvoiceProject = (invoiceId: number, projectId: number | null) => (pj.setInvoiceProject(this.db, invoiceId, projectId), true);
+  addProjectCost = (projectId: number, input: Parameters<typeof pj.addProjectCost>[2]) => pj.addProjectCost(this.db, projectId, input);
+  deleteProjectCost = (costId: number) => (pj.deleteProjectCost(this.db, costId), true);
+  /** Belege des Kunden aus SevDesk holen (aktualisiert verknüpfte) und zur Auswahl liefern. */
+  projectDocuments = (projectId: number) => pj.refreshProjectDocuments(this.db, this.client(), projectId);
+  linkProjectDocument = (projectId: number, doc: ReturnType<typeof pj.toDocument>) => pj.linkDocument(this.db, projectId, doc);
+  unlinkProjectDocument = (documentId: number) => (pj.unlinkDocument(this.db, documentId), true);
+  setProjectDocumentCounts = (documentId: number, counts: boolean) => (pj.setDocumentCounts(this.db, documentId, counts), true);
+
   nextOrderNumber = () => po.peekNextOrderNumber(this.db);
   setNextOrderNumber = (next: number) => po.setNextOrderNumber(this.db, next);
   attachQuote = (id: number, file: string) => po.attachQuote(this.db, id, file);
@@ -242,7 +261,7 @@ export class ErpService {
       expected_date: null, notes: null, created_at: new Date().toISOString(), quote_number: 'A-12345',
       quote_date: new Date().toISOString().slice(0, 10), quote_file: null, contact_person: 'Herr Max Muster',
       our_customer_number: '10001', delivery_time: 'KW 10', delivery_address: null, shipping_method: 'Spedition',
-      delivery_terms: null, payment_terms: '30 Tage netto',
+      delivery_terms: null, payment_terms: '30 Tage netto', project_id: null,
       supplier: { id: 0, sevdesk_id: null, name: 'Beispiel Lieferant GmbH', customer_number: null, email: null, street: 'Musterweg 1',
         zip: '12345', city: 'Musterstadt', country: 'Deutschland', deleted_in_sevdesk: 0 },
       supplier_number: 'L-1000', lines, totals: po.computeTotals(lines), receipts: [], invoices: [],
@@ -318,6 +337,7 @@ export class ErpService {
       const client = this.client();
       const push = await pushToSevdesk(this.db, client);
       const pull = await pullFromSevdesk(this.db, client);
+      await pj.refreshOpenProjects(this.db, client);
       this.lastResult =
         `${push.processed} übertragen, ${push.failed} Fehler · ` +
         `${pull.suppliers.created + pull.suppliers.updated} Lieferanten, ${pull.articles.created + pull.articles.updated} Artikel, ${pull.contacts} Kontakte abgeglichen` +
@@ -368,6 +388,9 @@ export const IPC_METHODS = [
   'getSettings', 'saveSettings', 'setToken', 'testConnection', 'licenseStatus', 'activateLicense',
   'listSuppliers', 'createSupplier', 'updateSupplier', 'listContacts', 'contactCategories', 'countries', 'createContact', 'listArticles', 'createArticle', 'updateArticle',
   'articlesBelowMinStock', 'adjustStock', 'listMovements',
+  'listProjects', 'getProject', 'createProject', 'updateProject', 'setProjectStatus', 'deleteProject', 'setOrderProject',
+  'setInvoiceProject', 'addProjectCost', 'deleteProjectCost', 'projectDocuments', 'linkProjectDocument', 'unlinkProjectDocument',
+  'setProjectDocumentCounts',
   'listOrders', 'getOrder', 'orderDefaults', 'nextOrderNumber', 'setNextOrderNumber', 'orderLogoPreview', 'supplierContactPersons', 'createOrder', 'updateOrder', 'deleteDraft', 'placeOrder', 'cancelOrder',
   'receiveGoods', 'listInvoices', 'recordInvoice', 'resolveUnclearInvoice',
   'syncNow', 'syncStatus', 'outbox', 'retryFailed', 'recentEvents',

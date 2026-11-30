@@ -218,6 +218,46 @@ const MIGRATIONS: string[] = [
   ALTER TABLE purchase_order_lines ADD COLUMN unit TEXT;
   ALTER TABLE purchase_order_lines ADD COLUMN long_text TEXT;
   `,
+  // 7: Projekte (Kundenaufträge) mit Nachkalkulation: Kundenbelege aus SevDesk, Bestellungen, weitere Kosten.
+  `
+  CREATE TABLE projects (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    number TEXT NOT NULL UNIQUE,
+    name TEXT NOT NULL,
+    customer_contact_id INTEGER REFERENCES contacts(id),
+    status TEXT NOT NULL DEFAULT 'open',
+    notes TEXT,
+    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+    updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+  );
+  CREATE TABLE project_documents (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    sevdesk_type TEXT NOT NULL,
+    sevdesk_id TEXT NOT NULL,
+    kind TEXT,
+    number TEXT,
+    doc_date TEXT,
+    status TEXT,
+    sum_net REAL NOT NULL DEFAULT 0,
+    sum_gross REAL NOT NULL DEFAULT 0,
+    counts INTEGER NOT NULL DEFAULT 1,
+    deleted_in_sevdesk INTEGER NOT NULL DEFAULT 0,
+    updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+    UNIQUE (project_id, sevdesk_type, sevdesk_id)
+  );
+  CREATE TABLE project_costs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    cost_date TEXT NOT NULL,
+    description TEXT NOT NULL,
+    amount_net REAL NOT NULL,
+    planned INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+  );
+  ALTER TABLE purchase_orders ADD COLUMN project_id INTEGER REFERENCES projects(id);
+  ALTER TABLE supplier_invoices ADD COLUMN project_id INTEGER REFERENCES projects(id);
+  `,
 ];
 
 export function openDatabase(file: string): DB {

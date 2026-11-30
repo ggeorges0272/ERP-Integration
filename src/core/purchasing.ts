@@ -34,6 +34,7 @@ export interface PurchaseOrder {
   shipping_method: string | null;
   delivery_terms: string | null;
   payment_terms: string | null;
+  project_id: number | null;
 }
 
 export interface PurchaseOrderLine {
@@ -79,7 +80,15 @@ export const ORDER_HEADER_FIELDS = [
 ] as const;
 export type OrderHeaderField = (typeof ORDER_HEADER_FIELDS)[number];
 
-export type OrderInput = { supplier_id: number; lines: OrderLineInput[] } & Partial<Record<OrderHeaderField, string | null>>;
+export type OrderInput = { supplier_id: number; lines: OrderLineInput[]; project_id?: number | null } & Partial<
+  Record<OrderHeaderField, string | null>
+>;
+
+function projectIdOf(db: DB, input: OrderInput): number | null {
+  const id = input.project_id ? Number(input.project_id) : null;
+  if (id && !db.prepare('SELECT 1 FROM projects WHERE id = ?').get(id)) throw new Error('Projekt nicht gefunden');
+  return id;
+}
 
 function headerValues(input: OrderInput): (string | null)[] {
   return ORDER_HEADER_FIELDS.map((f) => {
@@ -107,6 +116,7 @@ export interface OrderDetail extends PurchaseOrder {
 
 export interface OrderListItem extends PurchaseOrder {
   supplier_name: string;
+  project_number: string | null;
   total_net: number;
 }
 
@@ -218,13 +228,14 @@ function insertLines(db: DB, orderId: number, lines: Required<OrderLineInput>[])
 export function createOrder(db: DB, input: OrderInput): OrderDetail {
   getSupplier(db, input.supplier_id);
   const lines = validateLines(db, input.lines);
+  const projectId = projectIdOf(db, input);
   return db.transaction(() => {
     const info = db
       .prepare(
-        `INSERT INTO purchase_orders (number, supplier_id, ${ORDER_HEADER_FIELDS.join(', ')})
-         VALUES (?, ?, ${ORDER_HEADER_FIELDS.map(() => '?').join(', ')})`,
+        `INSERT INTO purchase_orders (number, supplier_id, project_id, ${ORDER_HEADER_FIELDS.join(', ')})
+         VALUES (?, ?, ?, ${ORDER_HEADER_FIELDS.map(() => '?').join(', ')})`,
       )
-      .run(`${DRAFT_PREFIX}tmp-${Date.now()}-${Math.random()}`, input.supplier_id, ...headerValues(input));
+      .run(`${DRAFT_PREFIX}tmp-${Date.now()}-${Math.random()}`, input.supplier_id, projectId, ...headerValues(input));
     const id = Number(info.lastInsertRowid);
     const number = `${DRAFT_PREFIX}${id}`;
     db.prepare('UPDATE purchase_orders SET number = ? WHERE id = ?').run(number, id);
@@ -239,11 +250,12 @@ export function updateOrder(db: DB, id: number, input: OrderInput): OrderDetail 
   if (order.status !== 'draft') throw new Error('Nur Entwürfe können bearbeitet werden');
   getSupplier(db, input.supplier_id);
   const lines = validateLines(db, input.lines);
+  const projectId = projectIdOf(db, input);
   return db.transaction(() => {
     db.prepare(
-      `UPDATE purchase_orders SET supplier_id = ?, ${ORDER_HEADER_FIELDS.map((f) => `${f} = ?`).join(', ')},
+      `UPDATE purchase_orders SET supplier_id = ?, project_id = ?, ${ORDER_HEADER_FIELDS.map((f) => `${f} = ?`).join(', ')},
          updated_at = datetime('now') WHERE id = ?`,
-    ).run(input.supplier_id, ...headerValues(input), id);
+    ).run(input.supplier_id, projectId, ...headerValues(input), id);
     db.prepare('DELETE FROM purchase_order_lines WHERE order_id = ?').run(id);
     insertLines(db, id, lines);
     return getOrder(db, id);
@@ -355,7 +367,7 @@ export function listOrders(db: DB, filter: { status?: OrderStatus } = {}): Order
   const params = filter.status ? [filter.status] : [];
   return db
     .prepare(
-      `SELECT o.*, s.name AS supplier_name,
+      `SELECT o.*, s.name AS supplier_name, (SELECT number FROM projects WHERE id = o.project_id) AS project_number,
          COALESCE((SELECT SUM(quantity * unit_price_net) FROM purchase_order_lines WHERE order_id = o.id), 0) AS total_net
        FROM purchase_orders o JOIN suppliers s ON s.id = o.supplier_id
        ${where} ORDER BY o.id DESC`,

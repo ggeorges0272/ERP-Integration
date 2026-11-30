@@ -42,6 +42,8 @@ export class FakeSevdesk {
   addresses: any[] = [];
   communicationWays: any[] = [];
   failDetails = false;
+  salesInvoices: any[] = [];
+  salesOrders: any[] = [];
   failCountries = false;
   private nextId = 1000;
 
@@ -86,6 +88,10 @@ export class FakeSevdesk {
       (path === '/ContactAddress' ? this.addresses : this.communicationWays).push(row);
       if (this.loseCreateResponse.delete(path)) throw new TypeError('fetch failed');
       return json({ objects: row }, 201);
+    }
+    if (method === 'GET' && (path === '/Invoice' || path === '/Order')) {
+      const cid = u.searchParams.get('contact[id]');
+      return page((path === '/Invoice' ? this.salesInvoices : this.salesOrders).filter((x) => !cid || x.contact?.id === cid));
     }
     if (method === 'GET' && path === '/StaticCountry') {
       if (this.failCountries) return json({ error: { message: 'kaputt' } }, 500);
