@@ -342,7 +342,8 @@ function orderEditor(order: any | null, suppliers: any[], articles: any[]) {
   };
 
   return h('div', {},
-    h('h1', {}, order ? `Bestellung ${order.number} (Entwurf)` : 'Neue Bestellung'),
+    h('h1', {}, order ? 'Bestellung (Entwurf)' : 'Neue Bestellung'),
+    h('p', { class: 'muted small' }, 'Die fortlaufende Bestellnummer wird beim Bestellen vergeben, damit gelöschte Entwürfe keine Lücken hinterlassen.'),
     h('div', { class: 'card' }, h('h2', { class: 'mt0' }, 'Angebot des Lieferanten'),
       h('div', { class: 'toolbar' }, h('button', { class: 'secondary', onclick: pickQuote }, quoteFile ? 'Anderes Angebot wählen' : 'Angebot hochladen'), quoteBox),
       h('div', { class: 'form mt' }, field('Angebots-Nr.', header.quote_number), field('Angebot vom', header.quote_date))),
@@ -672,7 +673,7 @@ async function syncView() {
 // ---------------------------------------------------------------------------
 
 async function settingsView() {
-  const [s, lic] = await Promise.all([api.call('getSettings'), api.call('licenseStatus')]);
+  const [s, lic, nextNo] = await Promise.all([api.call('getSettings'), api.call('licenseStatus'), api.call('nextOrderNumber')]);
   const token = h('input', { type: 'password', placeholder: s.hasToken ? '•••••••• (hinterlegt)' : 'API-Token aus SevDesk' });
   const inp = (name: string, extra: Record<string, any> = {}) => h('input', { name, value: s[name] ?? '', ...extra });
   // Firmendaten kommen aus SevDesk (Einstellungen › Unternehmen). Gesperrt ist nur, was SevDesk tatsächlich liefert;
@@ -716,6 +717,15 @@ async function settingsView() {
     : null;
   const tech = h('div', { class: 'form' },
     field('Präfix Bestellnummer', inp('order_prefix', { placeholder: 'B' })),
+    (() => {
+      const nextInput = h('input', { type: 'number', min: String(nextNo.next), step: '1', value: nextNo.next });
+      const preview = h('div', { class: 'muted small' }, `Nächste Bestellung: ${nextNo.number}`);
+      return field(`Nächste laufende Nummer ${nextNo.year}`, h('div', {},
+        h('div', { class: 'toolbar' }, nextInput, h('button', { class: 'secondary', onclick: async () => {
+          const r = await run(() => api.call('setNextOrderNumber', Number(nextInput.value)), 'Zähler gesetzt');
+          if (r) { preview.textContent = `Nächste Bestellung: ${r.number}`; nextInput.min = String(r.next); }
+        } }, 'Übernehmen')), preview));
+    })(),
     field('Buchungskonto für Wareneinkauf (ID in SevDesk)', inp('voucher_account_id', { placeholder: accountHint })),
     field('Steuerregel für Belege (Buchhaltung 2.0)', inp('voucher_tax_rule_id', { placeholder: '9 = Vorsteuerabziehbare Aufwendungen' })),
     field('Abgleich alle … Minuten', inp('sync_interval_minutes', { type: 'number', min: '5', placeholder: '15' })),

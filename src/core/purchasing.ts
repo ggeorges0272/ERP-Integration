@@ -131,13 +131,54 @@ export interface SupplierInvoice {
 // Bestellungen
 // ---------------------------------------------------------------------------
 
+/** Entwürfe tragen eine vorläufige Nummer; die echte, lückenlose Bestellnummer gibt es erst beim Bestellen. */
+export const DRAFT_PREFIX = 'Entwurf-';
+
+function formatOrderNumber(db: DB, year: number, n: number): string {
+  const prefix = getSetting(db, 'order_prefix') || 'B';
+  return `${prefix}-${year}-${String(n).padStart(4, '0')}`;
+}
+
+function lastOrderCounter(db: DB, year: number): number {
+  return Number(getSetting(db, `order_counter_${year}`) ?? '0');
+}
+
+/** Vergibt die nächste fortlaufende Bestellnummer des Jahres (nur beim Auslösen einer Bestellung). */
 export function nextOrderNumber(db: DB, now = new Date()): string {
   const year = now.getFullYear();
-  const key = `order_counter_${year}`;
-  const n = Number(getSetting(db, key) ?? '0') + 1;
-  setSetting(db, key, String(n));
-  const prefix = getSetting(db, 'order_prefix') ?? 'B';
-  return `${prefix}-${year}-${String(n).padStart(4, '0')}`;
+  let n = lastOrderCounter(db, year);
+  const exists = db.prepare('SELECT 1 FROM purchase_orders WHERE number = ?');
+  let number: string;
+  do {
+    n++;
+    number = formatOrderNumber(db, year, n);
+  } while (exists.get(number)); // nach Präfixwechsel oder Altbestand nie doppelt vergeben
+  setSetting(db, `order_counter_${year}`, String(n));
+  return number;
+}
+
+/** Die Nummer, die die nächste ausgelöste Bestellung in diesem Jahr bekommt. */
+export function peekNextOrderNumber(db: DB, now = new Date()): { year: number; next: number; number: string } {
+  const year = now.getFullYear();
+  const next = lastOrderCounter(db, year) + 1;
+  return { year, next, number: formatOrderNumber(db, year, next) };
+}
+
+/**
+ * Legt fest, ab welcher laufenden Nummer im aktuellen Jahr weitergezählt wird (z. B. 2086 → B-2026-2086).
+ * Zurückdrehen ist nicht erlaubt, damit keine Nummer doppelt vergeben wird.
+ */
+export function setNextOrderNumber(db: DB, next: number, now = new Date()): { year: number; next: number; number: string } {
+  const n = Number(next);
+  if (!Number.isInteger(n) || n < 1 || n > 999999) throw new Error('Bitte eine ganze Zahl ab 1 angeben');
+  const year = now.getFullYear();
+  const last = lastOrderCounter(db, year);
+  if (n <= last) {
+    throw new Error(`Die Nummer ${formatOrderNumber(db, year, last)} ist schon vergeben. Weiterzählen geht nur ab ${last + 1}.`);
+  }
+  setSetting(db, `order_counter_${year}`, String(n - 1));
+  logEvent(db, 'order.counter', `Bestellnummern zählen ab ${formatOrderNumber(db, year, n)} weiter`);
+  return peekNextOrderNumber(db, now);
 }
 
 function validateLines(db: DB, lines: OrderLineInput[]): Required<OrderLineInput>[] {
@@ -178,14 +219,15 @@ export function createOrder(db: DB, input: OrderInput): OrderDetail {
   getSupplier(db, input.supplier_id);
   const lines = validateLines(db, input.lines);
   return db.transaction(() => {
-    const number = nextOrderNumber(db);
     const info = db
       .prepare(
         `INSERT INTO purchase_orders (number, supplier_id, ${ORDER_HEADER_FIELDS.join(', ')})
          VALUES (?, ?, ${ORDER_HEADER_FIELDS.map(() => '?').join(', ')})`,
       )
-      .run(number, input.supplier_id, ...headerValues(input));
+      .run(`${DRAFT_PREFIX}tmp-${Date.now()}-${Math.random()}`, input.supplier_id, ...headerValues(input));
     const id = Number(info.lastInsertRowid);
+    const number = `${DRAFT_PREFIX}${id}`;
+    db.prepare('UPDATE purchase_orders SET number = ? WHERE id = ?').run(number, id);
     insertLines(db, id, lines);
     logEvent(db, 'order.created', `Bestellung ${number} angelegt`, { id });
     return getOrder(db, id);
@@ -251,11 +293,14 @@ export function deleteDraft(db: DB, id: number): void {
 export function placeOrder(db: DB, id: number, today = isoToday()): OrderDetail {
   const order = getOrderRow(db, id);
   if (order.status !== 'draft') throw new Error('Bestellung wurde bereits ausgelöst');
-  db.prepare(`UPDATE purchase_orders SET status = 'ordered', order_date = ?, updated_at = datetime('now') WHERE id = ?`).run(
-    today,
-    id,
-  );
-  logEvent(db, 'order.placed', `Bestellung ${order.number} ausgelöst`, { id });
+  db.transaction(() => {
+    // Ältere Entwürfe haben schon eine echte Nummer und behalten sie.
+    const number = order.number.startsWith(DRAFT_PREFIX) ? nextOrderNumber(db, new Date(`${today}T12:00:00`)) : order.number;
+    db.prepare(
+      `UPDATE purchase_orders SET status = 'ordered', number = ?, order_date = ?, updated_at = datetime('now') WHERE id = ?`,
+    ).run(number, today, id);
+    logEvent(db, 'order.placed', `Bestellung ${number} ausgelöst`, { id });
+  })();
   return getOrder(db, id);
 }
 

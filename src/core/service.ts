@@ -208,6 +208,8 @@ export class ErpService {
   }
 
   orderDefaults = (supplierId: number) => po.orderDefaults(this.db, supplierId);
+  nextOrderNumber = () => po.peekNextOrderNumber(this.db);
+  setNextOrderNumber = (next: number) => po.setNextOrderNumber(this.db, next);
   attachQuote = (id: number, file: string) => po.attachQuote(this.db, id, file);
 
   /** Ansprechpartner (Personen) eines Lieferanten aus SevDesk, für „z. Hd.“. */
@@ -330,7 +332,7 @@ export const IPC_METHODS = [
   'getSettings', 'saveSettings', 'setToken', 'testConnection', 'licenseStatus', 'activateLicense',
   'listSuppliers', 'createSupplier', 'updateSupplier', 'listContacts', 'contactCategories', 'countries', 'createContact', 'listArticles', 'createArticle', 'updateArticle',
   'articlesBelowMinStock', 'adjustStock', 'listMovements',
-  'listOrders', 'getOrder', 'orderDefaults', 'supplierContactPersons', 'createOrder', 'updateOrder', 'deleteDraft', 'placeOrder', 'cancelOrder',
+  'listOrders', 'getOrder', 'orderDefaults', 'nextOrderNumber', 'setNextOrderNumber', 'supplierContactPersons', 'createOrder', 'updateOrder', 'deleteDraft', 'placeOrder', 'cancelOrder',
   'receiveGoods', 'listInvoices', 'recordInvoice', 'resolveUnclearInvoice',
   'syncNow', 'syncStatus', 'outbox', 'retryFailed', 'recentEvents',
 ] as const satisfies readonly (keyof ErpService)[];

@@ -35,8 +35,9 @@ describe('Bestellungen', () => {
     const o1 = createOrder(db, { supplier_id: s.id, lines: [{ article_id: a.id, quantity: 10 }, { article_id: b.id, quantity: 1 }] });
     const o2 = createOrder(db, { supplier_id: s.id, lines: [{ description: 'Frei', quantity: 1, unit_price_net: 5 }] });
     const year = new Date().getFullYear();
-    expect(o1.number).toBe(`B-${year}-0001`);
-    expect(o2.number).toBe(`B-${year}-0002`);
+    expect(o1.number).toBe(`Entwurf-${o1.id}`);
+    expect(placeOrder(db, o2.id).number).toBe(`B-${year}-0001`);
+    expect(placeOrder(db, o1.id).number).toBe(`B-${year}-0002`);
     expect(o1.lines[0]).toMatchObject({ description: 'Brett Eiche', unit_price_net: 12.5, tax_rate: 19 });
     expect(o1.totals).toEqual({
       net: 165,
@@ -183,6 +184,32 @@ describe('Summen', () => {
     const inv = recordSupplierInvoice(db, { order_id: o.id, invoice_number: 'K1', invoice_date: '2026-11-29' });
     expect(getOrder(db, o.id).totals).toMatchObject({ net: 0.03, tax: 0.01, gross: 0.04 });
     expect(inv).toMatchObject({ sum_net: 0.03, sum_tax: 0.01, sum_gross: 0.04 });
+  });
+});
+
+describe('Bestellnummern', () => {
+  it('vergibt lückenlos erst beim Bestellen, auch wenn Entwürfe gelöscht werden', async () => {
+    const { deleteDraft } = await import('../src/core/purchasing');
+    const { s } = setup();
+    const l = [{ description: 'x', quantity: 1 }];
+    const a = createOrder(db, { supplier_id: s.id, lines: l });
+    const b = createOrder(db, { supplier_id: s.id, lines: l });
+    deleteDraft(db, a.id);
+    const c = createOrder(db, { supplier_id: s.id, lines: l });
+    expect(placeOrder(db, b.id, '2026-11-30').number).toBe('B-2026-0001');
+    expect(placeOrder(db, c.id, '2026-11-30').number).toBe('B-2026-0002');
+  });
+
+  it('zählt ab einem gewählten Startwert weiter und erlaubt kein Zurückdrehen', async () => {
+    const { setNextOrderNumber, peekNextOrderNumber } = await import('../src/core/purchasing');
+    const { s } = setup();
+    const now = new Date('2026-11-30T12:00:00');
+    expect(setNextOrderNumber(db, 2086, now)).toEqual({ year: 2026, next: 2086, number: 'B-2026-2086' });
+    const o = createOrder(db, { supplier_id: s.id, lines: [{ description: 'x', quantity: 1 }] });
+    expect(placeOrder(db, o.id, '2026-11-30').number).toBe('B-2026-2086');
+    expect(peekNextOrderNumber(db, now).number).toBe('B-2026-2087');
+    expect(() => setNextOrderNumber(db, 2000, now)).toThrow(/schon vergeben/);
+    expect(() => setNextOrderNumber(db, 1.5, now)).toThrow(/ganze Zahl/);
   });
 });
 
