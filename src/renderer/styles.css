@@ -53,3 +53,13 @@ input.w70 { width: 70px; } input.w90 { width: 90px; } input.w110 { width: 110px;
 .tab { background: transparent; color: var(--text); border: 1px solid var(--line); border-radius: 16px; padding: 4px 12px; }
 .tab.active { background: var(--accent); color: #fff; border-color: var(--accent); }
 input:disabled, select:disabled { background: var(--bg); color: var(--muted); cursor: default; }
+.desc-cell textarea { margin-top: 4px; min-height: 38px; font-size: 13px; }
+.lines td select + input { margin-top: 4px; }
+.w70 { width: 70px; min-width: 60px !important; }
+.pre { white-space: pre-line; }
+.lines td.desc-cell { min-width: 280px; width: 34%; }
+.lines td:first-child { min-width: 170px; }
+.lines td input[data-f=price] { min-width: 100px; }
+.lines td input[type=number] { max-width: 110px; }
+.lines td input[data-f=qty], .lines td input[data-f=tax] { max-width: 75px; }
+.lines td.desc-cell { min-width: 240px; }

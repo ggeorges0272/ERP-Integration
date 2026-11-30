@@ -201,6 +201,23 @@ const MIGRATIONS: string[] = [
   DROP TABLE contacts;
   ALTER TABLE contacts_new RENAME TO contacts;
   `,
+  // 6: Bestellung nach Vorlage des Kunden: Angebotsbezug, Konditionen, Ansprechpartner; Positionen mit Einheit,
+  //    Artikelnummer und Langtext.
+  `
+  ALTER TABLE purchase_orders ADD COLUMN quote_number TEXT;
+  ALTER TABLE purchase_orders ADD COLUMN quote_date TEXT;
+  ALTER TABLE purchase_orders ADD COLUMN quote_file TEXT;
+  ALTER TABLE purchase_orders ADD COLUMN contact_person TEXT;
+  ALTER TABLE purchase_orders ADD COLUMN our_customer_number TEXT;
+  ALTER TABLE purchase_orders ADD COLUMN delivery_time TEXT;
+  ALTER TABLE purchase_orders ADD COLUMN delivery_address TEXT;
+  ALTER TABLE purchase_orders ADD COLUMN shipping_method TEXT;
+  ALTER TABLE purchase_orders ADD COLUMN delivery_terms TEXT;
+  ALTER TABLE purchase_orders ADD COLUMN payment_terms TEXT;
+  ALTER TABLE purchase_order_lines ADD COLUMN part_number TEXT;
+  ALTER TABLE purchase_order_lines ADD COLUMN unit TEXT;
+  ALTER TABLE purchase_order_lines ADD COLUMN long_text TEXT;
+  `,
 ];
 
 export function openDatabase(file: string): DB {

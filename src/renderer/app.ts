@@ -5,6 +5,11 @@ interface ErpBridge {
   call<T = any>(method: string, ...args: unknown[]): Promise<T>;
   saveOrderPdf(orderId: number): Promise<string | null>;
   pickInvoiceFile(): Promise<string | null>;
+  pickQuoteFile(): Promise<string | null>;
+  attachQuote(orderId: number): Promise<any>;
+  openDataFile(file: string): Promise<boolean>;
+  pickOrderLogo(): Promise<string | null>;
+  clearOrderLogo(): Promise<boolean>;
 }
 // Nicht "erp" nennen: contextBridge legt window.erp als globale Bindung an.
 const api = (window as unknown as { erp: ErpBridge }).erp;
@@ -186,8 +191,25 @@ async function ordersView() {
   });
   return h('div', {},
     h('h1', {}, 'Bestellungen'),
-    h('div', { class: 'toolbar' }, h('button', { onclick: () => go('order', null) }, '+ Neue Bestellung'), h('div', { class: 'spacer' }), filter),
+    h('div', { class: 'toolbar' },
+      h('button', { onclick: async () => {
+        const file = await run(() => api.pickQuoteFile());
+        if (file) { pendingQuoteFile = file; go('order', null); }
+      } }, '+ Bestellung aus Angebot'),
+      h('button', { class: 'secondary', onclick: () => go('order', null) }, '+ Neue Bestellung'),
+      h('div', { class: 'spacer' }), filter),
     tableBox);
+}
+
+/** Vor dem Öffnen einer neuen Bestellung gewähltes Angebot (Schnellbestellung). */
+let pendingQuoteFile: string | null = null;
+
+const fileName = (p: string) => p.split(/[\\/]/).pop()!.replace(/^\d+_/, '');
+
+function quoteLink(file: string | null) {
+  return file
+    ? h('a', { href: '#', onclick: (e: Event) => { e.preventDefault(); void run(() => api.openDataFile(file)); } }, fileName(file))
+    : h('span', { class: 'muted small' }, 'kein Angebot hinterlegt');
 }
 
 async function orderDetailView(id: number | null) {
@@ -206,8 +228,49 @@ function orderEditor(order: any | null, suppliers: any[], articles: any[]) {
   }
   const supplier = h('select', { name: 'supplier_id' }, suppliers.filter((s) => !s.deleted_in_sevdesk || order?.supplier_id === s.id)
     .map((s) => h('option', { value: s.id, selected: order?.supplier_id === s.id }, s.name + deletedHint(s))));
+  const txt = (name: string, placeholder = '') => h('input', { name, value: order?.[name] ?? '', placeholder });
   const expected = h('input', { type: 'date', name: 'expected_date', value: order?.expected_date ?? '' });
   const notes = h('textarea', { name: 'notes' }, order?.notes ?? '');
+  const personsList = h('datalist', { id: 'contact-persons' });
+  const contactPerson = h('input', { name: 'contact_person', value: order?.contact_person ?? '', list: 'contact-persons', placeholder: 'z. B. Herr Martin Wermeier' });
+  const header = {
+    quote_number: txt('quote_number', 'z. B. 2026-30192'),
+    quote_date: h('input', { type: 'date', name: 'quote_date', value: order?.quote_date ?? '' }),
+    contact_person: contactPerson,
+    our_customer_number: txt('our_customer_number', 'Kundennummer beim Lieferanten'),
+    delivery_time: txt('delivery_time', 'z. B. KW 04 2027'),
+    delivery_address: txt('delivery_address', 'leer = an unsere Firmenadresse'),
+    shipping_method: txt('shipping_method', 'z. B. Spedition'),
+    delivery_terms: txt('delivery_terms', 'z. B. DAP - Incoterms 2020, inkl. Verpackung'),
+    payment_terms: txt('payment_terms', 'z. B. 30 Tage netto'),
+  };
+  let quoteFile: string | null = order?.quote_file ?? pendingQuoteFile;
+  pendingQuoteFile = null;
+  const quoteBox = h('span', {}, quoteLink(quoteFile));
+  const pickQuote = async () => {
+    const f = await run(() => api.pickQuoteFile());
+    if (f) { quoteFile = f; quoteBox.replaceChildren(quoteLink(f)); }
+  };
+  const autoFilled = new Map<string, string>();
+  // Lieferantenwechsel: Ansprechpartner laden und leere Felder mit Werten der letzten Bestellung füllen.
+  const onSupplier = async (fillDefaults: boolean) => {
+    const id = Number(supplier.value);
+    if (!id) return;
+    const [persons, defaults] = await Promise.all([
+      api.call<string[]>('supplierContactPersons', id), api.call<Record<string, string>>('orderDefaults', id),
+    ]);
+    personsList.replaceChildren(...persons.map((p) => h('option', { value: p })));
+    if (!fillDefaults) return;
+    // Automatisch gesetzte Werte des vorigen Lieferanten ersetzen; von Hand geänderte Felder bleiben.
+    for (const [k, el] of Object.entries(header as Record<string, HTMLInputElement>)) {
+      if (!['contact_person', 'our_customer_number', 'delivery_address', 'shipping_method', 'delivery_terms', 'payment_terms'].includes(k)) continue;
+      if (el.value && el.value !== autoFilled.get(k)) continue;
+      el.value = defaults[k] ?? '';
+      autoFilled.set(k, el.value);
+    }
+  };
+  supplier.addEventListener('change', () => void onSupplier(true));
+  void onSupplier(!order);
   const tbody = h('tbody', {});
   const totalsBox = h('div', {});
   const byId = new Map(articles.map((a) => [String(a.id), a]));
@@ -233,18 +296,21 @@ function orderEditor(order: any | null, suppliers: any[], articles: any[]) {
 
   const addLine = (l: any = {}) => {
     const art = h('select', { 'data-f': 'article' }, h('option', { value: '' }, '– freie Position –'),
-      articles.filter((a) => (a.is_stock_item && !a.deleted_in_sevdesk) || l.article_id === a.id)
+      articles.filter((a) => !a.deleted_in_sevdesk || l.article_id === a.id)
         .map((a) => h('option', { value: a.id, selected: l.article_id === a.id }, `${a.part_number ? a.part_number + ' · ' : ''}${a.name}${deletedHint(a)}`)));
-    const desc = h('input', { 'data-f': 'desc', value: l.description ?? '' });
+    const desc = h('input', { 'data-f': 'desc', value: l.description ?? '', placeholder: 'Bezeichnung' });
+    const longText = h('textarea', { 'data-f': 'long', rows: 2, placeholder: 'Details, eine Zeile je Punkt (optional)' }, l.long_text ?? '');
+    const partNo = h('input', { 'data-f': 'partno', value: l.part_number ?? '', placeholder: 'Art.-Nr.' });
+    const unit = h('input', { 'data-f': 'unit', value: l.unit ?? 'Stk.', class: 'w70' });
     const qty = h('input', { 'data-f': 'qty', type: 'number', min: '0', step: 'any', value: l.quantity ?? 1 });
     const price = h('input', { 'data-f': 'price', type: 'number', min: '0', step: '0.01', value: l.unit_price_net ?? 0 });
     const tax = h('input', { 'data-f': 'tax', type: 'number', min: '0', step: '1', value: l.tax_rate ?? 19 });
     art.addEventListener('change', () => {
       const a = byId.get(art.value);
-      if (a) { desc.value = a.name; price.value = String(a.purchase_price ?? 0); tax.value = String(a.tax_rate ?? 19); }
+      if (a) { desc.value = a.name; partNo.value = a.part_number ?? ''; price.value = String(a.purchase_price ?? 0); tax.value = String(a.tax_rate ?? 19); }
       recalc();
     });
-    const tr = h('tr', {}, h('td', {}, art), h('td', {}, desc), h('td', {}, qty), h('td', {}, price), h('td', {}, tax),
+    const tr = h('tr', {}, h('td', {}, art, partNo), h('td', { class: 'desc-cell' }, desc, longText), h('td', {}, qty), h('td', {}, unit), h('td', {}, price), h('td', {}, tax),
       h('td', { class: 'num', 'data-f': 'total' }),
       h('td', {}, h('button', { class: 'danger small-btn', onclick: () => (tr.remove(), recalc()) }, '✕')));
     [qty, price, tax].forEach((i) => i.addEventListener('input', recalc));
@@ -257,9 +323,14 @@ function orderEditor(order: any | null, suppliers: any[], articles: any[]) {
     supplier_id: Number(supplier.value),
     expected_date: expected.value || null,
     notes: notes.value || null,
+    quote_file: quoteFile,
+    ...Object.fromEntries(Object.entries(header).map(([k, el]) => [k, (el as HTMLInputElement).value || null])),
     lines: [...tbody.querySelectorAll('tr')].map((tr) => ({
       article_id: Number((tr.querySelector('[data-f=article]') as HTMLSelectElement).value) || null,
       description: (tr.querySelector('[data-f=desc]') as HTMLInputElement).value,
+      long_text: (tr.querySelector('[data-f=long]') as HTMLTextAreaElement).value || null,
+      part_number: (tr.querySelector('[data-f=partno]') as HTMLInputElement).value || null,
+      unit: (tr.querySelector('[data-f=unit]') as HTMLInputElement).value || null,
       quantity: Number((tr.querySelector('[data-f=qty]') as HTMLInputElement).value),
       unit_price_net: Number((tr.querySelector('[data-f=price]') as HTMLInputElement).value),
       tax_rate: Number((tr.querySelector('[data-f=tax]') as HTMLInputElement).value),
@@ -271,10 +342,21 @@ function orderEditor(order: any | null, suppliers: any[], articles: any[]) {
   };
 
   return h('div', {},
-    h('h1', {}, order ? `Bestellung ${order.number} (Entwurf)` : 'Neue Bestellung'),
-    h('div', { class: 'card form' }, field('Lieferant', supplier), field('Gewünschter Liefertermin', expected), field('Hinweise für den Lieferanten', notes)),
+    h('h1', {}, order ? 'Bestellung (Entwurf)' : 'Neue Bestellung'),
+    h('p', { class: 'muted small' }, 'Die fortlaufende Bestellnummer wird beim Bestellen vergeben, damit gelöschte Entwürfe keine Lücken hinterlassen.'),
+    h('div', { class: 'card' }, h('h2', { class: 'mt0' }, 'Angebot des Lieferanten'),
+      h('div', { class: 'toolbar' }, h('button', { class: 'secondary', onclick: pickQuote }, quoteFile ? 'Anderes Angebot wählen' : 'Angebot hochladen'), quoteBox),
+      h('div', { class: 'form mt' }, field('Angebots-Nr.', header.quote_number), field('Angebot vom', header.quote_date))),
+    h('div', { class: 'card' }, h('h2', { class: 'mt0' }, 'Lieferant'),
+      h('div', { class: 'form' }, field('Lieferant', supplier), field('z. Hd. (Ansprechpartner)', contactPerson), personsList,
+        field('Unsere Kunden-Nr. beim Lieferanten', header.our_customer_number))),
+    h('div', { class: 'card' }, h('h2', { class: 'mt0' }, 'Lieferung und Konditionen'),
+      h('div', { class: 'form' }, field('Gewünschter Liefertermin (Text)', header.delivery_time), field('oder als Datum', expected),
+        field('Lieferanschrift', header.delivery_address), field('Versandart', header.shipping_method),
+        field('Lieferbedingungen', header.delivery_terms), field('Zahlungsbedingungen', header.payment_terms),
+        field('Weitere Hinweise für den Lieferanten', notes))),
     h('table', { class: 'lines' },
-      h('thead', {}, h('tr', {}, h('th', {}, 'Artikel'), h('th', {}, 'Bezeichnung'), h('th', {}, 'Menge'), h('th', {}, 'EK netto'), h('th', {}, 'USt. %'), h('th', { class: 'num' }, 'Gesamt'), h('th', {}))),
+      h('thead', {}, h('tr', {}, h('th', {}, 'Artikel / Art.-Nr.'), h('th', {}, 'Bezeichnung und Details'), h('th', {}, 'Menge'), h('th', {}, 'Einheit'), h('th', {}, 'EK netto'), h('th', {}, 'USt. %'), h('th', { class: 'num' }, 'Gesamt'), h('th', {}))),
       tbody),
     h('div', { class: 'toolbar mt' }, h('button', { class: 'secondary', onclick: () => addLine() }, '+ Position')),
     totalsBox,
@@ -304,7 +386,8 @@ function orderReadonly(o: any) {
       const rest = Math.max(0, l.quantity - l.received_quantity);
       const inp = h('input', { type: 'number', min: '0', step: 'any', value: rest });
       receiptInputs.set(l.id, inp);
-      return h('tr', {}, h('td', {}, l.position), h('td', {}, l.description), h('td', { class: 'num' }, num(l.quantity)),
+      return h('tr', {}, h('td', {}, l.position), h('td', {}, l.part_number ? h('span', { class: 'muted small' }, l.part_number + ' · ') : null, l.description,
+        l.long_text ? h('div', { class: 'muted small pre' }, l.long_text) : null), h('td', { class: 'num' }, num(l.quantity)),
         h('td', { class: 'num' }, num(l.received_quantity)), h('td', { class: 'num' }, eur(l.unit_price_net)),
         h('td', { class: 'num' }, eur(l.quantity * l.unit_price_net)), open && h('td', {}, inp));
     })));
@@ -348,10 +431,16 @@ function orderReadonly(o: any) {
       o.status === 'ordered' && h('button', { class: 'danger', onclick: async () => { if (await run(() => api.call('cancelOrder', o.id), 'Storniert')) go('order', o.id); } }, 'Stornieren'),
       h('button', { class: 'secondary', onclick: () => go('orders') }, 'Zurück')),
     h('div', { class: 'card grid' },
-      h('div', {}, h('div', { class: 'muted small' }, 'Lieferant'), o.supplier.name),
+      h('div', {}, h('div', { class: 'muted small' }, 'Lieferant'), o.supplier.name, o.contact_person ? h('div', { class: 'small' }, `z. Hd. ${o.contact_person}`) : null),
       h('div', {}, h('div', { class: 'muted small' }, 'Bestellt am'), deDate(o.order_date)),
-      h('div', {}, h('div', { class: 'muted small' }, 'Liefertermin'), deDate(o.expected_date)),
-      h('div', {}, h('div', { class: 'muted small' }, 'Summe'), `${eur(o.totals.net)} netto · ${eur(o.totals.gross)} brutto`)),
+      h('div', {}, h('div', { class: 'muted small' }, 'Liefertermin'), o.delivery_time || deDate(o.expected_date)),
+      h('div', {}, h('div', { class: 'muted small' }, 'Summe'), `${eur(o.totals.net)} netto · ${eur(o.totals.gross)} brutto`),
+      h('div', {}, h('div', { class: 'muted small' }, 'Angebot'),
+        [o.quote_number, o.quote_date ? deDate(o.quote_date) : ''].filter(Boolean).join(' vom ') || '–', h('div', { class: 'small' }, quoteLink(o.quote_file)),
+        o.status !== 'cancelled' && h('button', { class: 'secondary small-btn mt', onclick: async () => { if (await run(() => api.attachQuote(o.id), 'Angebot hinterlegt')) go('order', o.id); } },
+          o.quote_file ? 'Angebot ersetzen' : 'Angebot hochladen')),
+      [['Lieferanschrift', o.delivery_address], ['Versandart', o.shipping_method], ['Lieferbedingungen', o.delivery_terms], ['Zahlungsbedingungen', o.payment_terms]]
+        .filter(([, v]) => v).map(([k, v]) => h('div', {}, h('div', { class: 'muted small' }, k), v))),
     lines,
     receiptBox,
     o.receipts.length > 0 && h('div', {}, h('h2', {}, 'Wareneingänge'),
@@ -584,7 +673,7 @@ async function syncView() {
 // ---------------------------------------------------------------------------
 
 async function settingsView() {
-  const [s, lic] = await Promise.all([api.call('getSettings'), api.call('licenseStatus')]);
+  const [s, lic, nextNo] = await Promise.all([api.call('getSettings'), api.call('licenseStatus'), api.call('nextOrderNumber')]);
   const token = h('input', { type: 'password', placeholder: s.hasToken ? '•••••••• (hinterlegt)' : 'API-Token aus SevDesk' });
   const inp = (name: string, extra: Record<string, any> = {}) => h('input', { name, value: s[name] ?? '', ...extra });
   // Firmendaten kommen aus SevDesk (Einstellungen › Unternehmen). Gesperrt ist nur, was SevDesk tatsächlich liefert;
@@ -628,10 +717,35 @@ async function settingsView() {
     : null;
   const tech = h('div', { class: 'form' },
     field('Präfix Bestellnummer', inp('order_prefix', { placeholder: 'B' })),
+    (() => {
+      const nextInput = h('input', { type: 'number', min: String(nextNo.next), step: '1', value: nextNo.next });
+      const preview = h('div', { class: 'muted small' }, `Nächste Bestellung: ${nextNo.number}`);
+      return field(`Nächste laufende Nummer ${nextNo.year}`, h('div', {},
+        h('div', { class: 'toolbar' }, nextInput, h('button', { class: 'secondary', onclick: async () => {
+          const r = await run(() => api.call('setNextOrderNumber', Number(nextInput.value)), 'Zähler gesetzt');
+          if (r) { preview.textContent = `Nächste Bestellung: ${r.number}`; nextInput.min = String(r.next); }
+        } }, 'Übernehmen')), preview));
+    })(),
     field('Buchungskonto für Wareneinkauf (ID in SevDesk)', inp('voucher_account_id', { placeholder: accountHint })),
     field('Steuerregel für Belege (Buchhaltung 2.0)', inp('voucher_tax_rule_id', { placeholder: '9 = Vorsteuerabziehbare Aufwendungen' })),
     field('Abgleich alle … Minuten', inp('sync_interval_minutes', { type: 'number', min: '5', placeholder: '15' })),
     field('API-Adresse (nur für Tests ändern)', inp('sevdesk_base_url', { placeholder: 'https://my.sevdesk.de/api/v1' })));
+  const d = s.orderTemplateDefaults ?? {};
+  const logoLabel = h('span', { class: 'muted small' }, s.orderLogoFile ? fileName(s.orderLogoFile) : 'kein Logo');
+  const tpl = h('div', { class: 'form' },
+    field('Besteller', inp('order_buyer_name', { placeholder: d.buyerName || 'Name' })),
+    field('Telefon Besteller', inp('order_buyer_phone', { placeholder: d.buyerPhone || '' })),
+    field('E-Mail Besteller', inp('order_buyer_email', { placeholder: d.buyerEmail || '' })),
+    field('Feld „Bestellung bestätigt“', h('select', { name: 'order_confirmation_box' },
+      h('option', { value: '1', selected: s.order_confirmation_box !== '0' }, 'anzeigen'),
+      h('option', { value: '0', selected: s.order_confirmation_box === '0' }, 'weglassen'))),
+    field('Einleitung ({angebot} = Bezug auf das Angebot)', h('textarea', { name: 'order_intro', placeholder: d.intro }, s.order_intro ?? '')),
+    field('Hinweise „Bitte beachten Sie“ (eine Zeile je Punkt)', h('textarea', { name: 'order_hints', rows: 4, placeholder: d.hints }, s.order_hints ?? '')),
+    field('Grußformel', inp('order_closing', { placeholder: 'Mit freundlichen Grüßen' })),
+    field('Standard-Lieferanschrift', inp('order_default_delivery_address', { placeholder: 'leer = Firmenadresse' })),
+    field('Standard-Versandart', inp('order_default_shipping_method', { placeholder: 'z. B. Spedition' })),
+    field('Standard-Lieferbedingungen', inp('order_default_delivery_terms', { placeholder: 'z. B. DAP - Incoterms 2020' })),
+    field('Standard-Zahlungsbedingungen', inp('order_default_payment_terms', { placeholder: 'z. B. 30 Tage netto' })));
   const licKey = h('textarea', { placeholder: 'Lizenzschlüssel einfügen' });
 
   return h('div', {},
@@ -658,9 +772,16 @@ async function settingsView() {
     h('div', { class: 'card' }, h('h2', { class: 'mt0' }, 'Buchhaltung & Abgleich'),
       bookkeepingInfo && h('p', { class: 'muted small' }, 'Aus SevDesk (Buchhaltung & Steuer):'), bookkeepingInfo,
       bookkeepingInfo && h('p', { class: 'muted small mt' }, 'Einstellungen dieser App:'), tech),
+    h('div', { class: 'card' }, h('h2', { class: 'mt0' }, 'Bestellvorlage'),
+      h('p', { class: 'muted small' }, 'So sieht das Bestellschreiben an den Lieferanten aus. Leere Felder nutzen den grauen Vorschlag. Konditionen übernimmt jede neue Bestellung aus der letzten beim selben Lieferanten, sonst diese Standardwerte.'),
+      h('div', { class: 'toolbar' },
+        h('button', { class: 'secondary', onclick: async () => { const f = await run(() => api.pickOrderLogo()); if (f) logoLabel.textContent = fileName(f); } }, 'Logo wählen'),
+        h('button', { class: 'secondary', onclick: async () => { if (await run(() => api.clearOrderLogo())) logoLabel.textContent = 'kein Logo'; } }, 'Logo entfernen'),
+        logoLabel),
+      h('div', { class: 'mt' }, tpl)),
     h('div', { class: 'toolbar' }, h('button', { onclick: () => {
       const companyValues = Object.fromEntries(Object.entries(readForm(company)).filter(([k]) => !locked.has(k)));
-      return run(() => api.call('saveSettings', { ...companyValues, ...readForm(tech) }), 'Einstellungen gespeichert');
+      return run(() => api.call('saveSettings', { ...companyValues, ...readForm(tech), ...readForm(tpl) }), 'Einstellungen gespeichert');
     } }, 'Einstellungen speichern')),
     h('div', { class: 'card' }, h('h2', { class: 'mt0' }, 'Lizenz'),
       h('p', {}, lic.message),

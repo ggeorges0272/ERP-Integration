@@ -6,7 +6,9 @@ import {
   cancelOrder,
   computeTotals,
   createOrder,
+  attachQuote,
   getOrder,
+  orderDefaults,
   placeOrder,
   receiveGoods,
   recordSupplierInvoice,
@@ -33,8 +35,9 @@ describe('Bestellungen', () => {
     const o1 = createOrder(db, { supplier_id: s.id, lines: [{ article_id: a.id, quantity: 10 }, { article_id: b.id, quantity: 1 }] });
     const o2 = createOrder(db, { supplier_id: s.id, lines: [{ description: 'Frei', quantity: 1, unit_price_net: 5 }] });
     const year = new Date().getFullYear();
-    expect(o1.number).toBe(`B-${year}-0001`);
-    expect(o2.number).toBe(`B-${year}-0002`);
+    expect(o1.number).toBe(`Entwurf-${o1.id}`);
+    expect(placeOrder(db, o2.id).number).toBe(`B-${year}-0001`);
+    expect(placeOrder(db, o1.id).number).toBe(`B-${year}-0002`);
     expect(o1.lines[0]).toMatchObject({ description: 'Brett Eiche', unit_price_net: 12.5, tax_rate: 19 });
     expect(o1.totals).toEqual({
       net: 165,
@@ -184,6 +187,90 @@ describe('Summen', () => {
   });
 });
 
+describe('Bestellnummern', () => {
+  it('vergibt lückenlos erst beim Bestellen, auch wenn Entwürfe gelöscht werden', async () => {
+    const { deleteDraft } = await import('../src/core/purchasing');
+    const { s } = setup();
+    const l = [{ description: 'x', quantity: 1 }];
+    const a = createOrder(db, { supplier_id: s.id, lines: l });
+    const b = createOrder(db, { supplier_id: s.id, lines: l });
+    deleteDraft(db, a.id);
+    const c = createOrder(db, { supplier_id: s.id, lines: l });
+    expect(placeOrder(db, b.id, '2026-11-30').number).toBe('B-2026-0001');
+    expect(placeOrder(db, c.id, '2026-11-30').number).toBe('B-2026-0002');
+  });
+
+  it('zählt ab einem gewählten Startwert weiter und erlaubt kein Zurückdrehen', async () => {
+    const { setNextOrderNumber, peekNextOrderNumber } = await import('../src/core/purchasing');
+    const { s } = setup();
+    const now = new Date('2026-11-30T12:00:00');
+    expect(setNextOrderNumber(db, 2086, now)).toEqual({ year: 2026, next: 2086, number: 'B-2026-2086' });
+    const o = createOrder(db, { supplier_id: s.id, lines: [{ description: 'x', quantity: 1 }] });
+    expect(placeOrder(db, o.id, '2026-11-30').number).toBe('B-2026-2086');
+    expect(peekNextOrderNumber(db, now).number).toBe('B-2026-2087');
+    expect(() => setNextOrderNumber(db, 2000, now)).toThrow(/schon vergeben/);
+    expect(() => setNextOrderNumber(db, 1.5, now)).toThrow(/ganze Zahl/);
+  });
+});
+
+describe('Bestellung nach Vorlage', () => {
+  it('speichert Angebotsbezug, Konditionen und Positionsdetails', () => {
+    const { s } = setup();
+    const o = createOrder(db, {
+      supplier_id: s.id,
+      quote_number: '2026-30192',
+      quote_date: '2026-11-26',
+      quote_file: '/daten/angebote/1_angebot.pdf',
+      contact_person: 'Herr Martin Wermeier',
+      our_customer_number: '11504',
+      delivery_time: 'KW 04 2027',
+      delivery_address: 'Eisenwerk Bassum GmbH, Hinterm Bahnhof 3, 27211 Bassum',
+      shipping_method: 'Spedition',
+      delivery_terms: 'DAP - Incoterms 2020, inkl. Verpackung',
+      payment_terms: '  ',
+      lines: [{ description: 'Schweißvorrichtungen', long_text: '• Konstruktion\n• Fertigung\n', unit: 'Stk.', part_number: 'V-1', quantity: 2, unit_price_net: 17500 }],
+    });
+    expect(o).toMatchObject({ quote_number: '2026-30192', delivery_time: 'KW 04 2027', payment_terms: null });
+    expect(o.lines[0]).toMatchObject({ unit: 'Stk.', part_number: 'V-1', long_text: '• Konstruktion\n• Fertigung' });
+    expect(o.totals.gross).toBe(41650);
+
+    // Die nächste Bestellung beim selben Lieferanten übernimmt Kundennummer, Ansprechpartner und Konditionen
+    expect(orderDefaults(db, s.id)).toEqual({
+      contact_person: 'Herr Martin Wermeier',
+      our_customer_number: '11504',
+      delivery_address: 'Eisenwerk Bassum GmbH, Hinterm Bahnhof 3, 27211 Bassum',
+      shipping_method: 'Spedition',
+      delivery_terms: 'DAP - Incoterms 2020, inkl. Verpackung',
+    });
+  });
+
+  it('trennt Lieferanten-Nr. (SevDesk) und unsere Kundennummer (am Lieferanten)', () => {
+    const s = createSupplier(db, { name: 'Vinyas', customer_number: '11504' });
+    db.prepare("UPDATE suppliers SET sevdesk_id = '77' WHERE id = ?").run(s.id);
+    db.prepare("INSERT INTO contacts (sevdesk_id, name, customer_number) VALUES ('77', 'Vinyas', 'L-1123')").run();
+    expect(orderDefaults(db, s.id)).toEqual({ our_customer_number: '11504' });
+    const o = createOrder(db, { supplier_id: s.id, lines: [{ description: 'x', quantity: 1 }] });
+    expect(o).toMatchObject({ supplier_number: 'L-1123', our_customer_number: '11504' });
+  });
+
+  it('nimmt Standardwerte, wenn es noch keine Bestellung beim Lieferanten gibt', async () => {
+    const { setSetting } = await import('../src/core/db');
+    const { s } = setup();
+    setSetting(db, 'order_default_payment_terms', '30 Tage netto');
+    expect(orderDefaults(db, s.id)).toEqual({ payment_terms: '30 Tage netto' });
+  });
+
+  it('hängt ein Angebot auch nach dem Bestellen an, aber nicht nach Storno', () => {
+    const { s, a } = setup();
+    const o = createOrder(db, { supplier_id: s.id, lines: [{ article_id: a.id, quantity: 1 }] });
+    placeOrder(db, o.id);
+    expect(attachQuote(db, o.id, '/x/angebot.pdf', 'A-7').quote_number).toBe('A-7');
+    expect(attachQuote(db, o.id, '/x/angebot2.pdf').quote_number).toBe('A-7');
+    cancelOrder(db, o.id);
+    expect(() => attachQuote(db, o.id, '/x/a.pdf')).toThrow(/Storniert/i);
+  });
+});
+
 describe('PDF', () => {
   it('erzeugt ein gültiges PDF', async () => {
     const { s, a } = setup();
@@ -191,5 +278,24 @@ describe('PDF', () => {
     const pdf = await renderOrderPdf(getOrder(db, o.id), { name: 'Musterfirma GmbH', street: 'Str. 1', zipCity: '10115 Berlin' });
     expect(pdf.subarray(0, 4).toString()).toBe('%PDF');
     expect(pdf.length).toBeGreaterThan(1000);
+  });
+
+  it('bricht lange Bestellungen auf mehrere Seiten um', async () => {
+    const { s } = setup();
+    const lines = Array.from({ length: 40 }, (_, i) => ({ description: `Position ${i + 1}`, long_text: '• a\n• b', quantity: 1, unit_price_net: 10 }));
+    const o = createOrder(db, { supplier_id: s.id, quote_number: 'Q1', lines });
+    const pdf = await renderOrderPdf(getOrder(db, o.id), { name: 'Musterfirma GmbH' }, { hints: 'Hinweis 1\nHinweis 2', logo: Buffer.from('kein Bild') });
+    const pages = (pdf.toString('latin1').match(/\/Type \/Page\b/g) ?? []).length;
+    expect(pages).toBeGreaterThan(1);
+  });
+
+  it('rechnet umgebrochene Artikelnummern in die Zeilenhöhe ein', async () => {
+    const { s } = setup();
+    const line = { description: 'Kurz', part_number: 'SEHR-LANGE-ARTIKELNUMMER-12345-ABCDE', quantity: 1, unit_price_net: 1 };
+    const one = createOrder(db, { supplier_id: s.id, lines: Array(30).fill(line) });
+    const short = createOrder(db, { supplier_id: s.id, lines: Array(30).fill({ ...line, part_number: 'A1' }) });
+    const pages = async (id: number) =>
+      ((await renderOrderPdf(getOrder(db, id), { name: 'X' })).toString('latin1').match(/\/Type \/Page\b/g) ?? []).length;
+    expect(await pages(one.id)).toBeGreaterThan(await pages(short.id));
   });
 });
