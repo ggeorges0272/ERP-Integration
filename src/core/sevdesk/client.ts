@@ -211,6 +211,16 @@ export class SevdeskClient {
     return this.listAll<SevdeskContactAddress>('/ContactAddress');
   }
 
+  /** Adressen eines Kontakts. */
+  listAddressesOf(contactId: string): Promise<SevdeskContactAddress[]> {
+    return this.listAll<SevdeskContactAddress>('/ContactAddress', { 'contact[id]': contactId, 'contact[objectName]': 'Contact' });
+  }
+
+  /** Kommunikationswege eines Kontakts. */
+  listCommunicationWaysOf(contactId: string): Promise<SevdeskCommunicationWay[]> {
+    return this.listAll<SevdeskCommunicationWay>('/CommunicationWay', { 'contact[id]': contactId, 'contact[objectName]': 'Contact' });
+  }
+
   /** Alle E-Mail-Adressen, Telefonnummern und Webseiten aller Kontakte. */
   listCommunicationWays(): Promise<SevdeskCommunicationWay[]> {
     return this.listAll<SevdeskCommunicationWay>('/CommunicationWay');

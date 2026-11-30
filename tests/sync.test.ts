@@ -494,6 +494,19 @@ describe('Kontakte anlegen', () => {
     expect(listContacts(db)[0].sevdesk_id).toBe(fake.contacts[0].id);
   });
 
+  it('legt Adresse und E-Mail nach verlorener Antwort nicht doppelt an', async () => {
+    createContact(db, { name: 'Z GmbH', categoryId: '3', street: 'Weg 2', city: 'Köln', email: 'z@z.de', phone: '0221' });
+    fake.loseCreateResponse.add('/ContactAddress');
+    expect((await pushToSevdesk(db, client)).failed).toBe(1);
+    await pushToSevdesk(db, client, later());
+    fake.loseCreateResponse.add('/CommunicationWay');
+    await pushToSevdesk(db, client, new Date(Date.now() + 4 * 3600_000));
+    await pushToSevdesk(db, client, new Date(Date.now() + 8 * 3600_000));
+    expect(fake.addresses).toHaveLength(1);
+    expect(fake.communicationWays.map((w) => w.value).sort()).toEqual(['0221', 'z@z.de']);
+    expect(outboxSummary(db)).toMatchObject({ pending: 0, failed: 0 });
+  });
+
   it('übernimmt den Kontakt, auch wenn SevDesk Adresse oder E-Mail ablehnt', async () => {
     fake.failDetails = true;
     createContact(db, { name: 'Y GmbH', categoryId: '3', city: 'Berlin', email: 'y@y.de' });

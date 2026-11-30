@@ -70,7 +70,8 @@ export class FakeSevdesk {
     if (method === 'GET' && path === '/Tools/bookkeepingSystemVersion') return json({ objects: { version: this.version } });
     if (method === 'GET' && (path === '/ContactAddress' || path === '/CommunicationWay')) {
       if (this.failDetails) return json({ error: { message: 'kaputt' } }, 500);
-      return page(path === '/ContactAddress' ? this.addresses : this.communicationWays);
+      const cid = u.searchParams.get('contact[id]');
+      return page((path === '/ContactAddress' ? this.addresses : this.communicationWays).filter((x) => !cid || x.contact?.id === cid));
     }
     if (method === 'POST' && (path === '/ContactAddress' || path === '/CommunicationWay')) {
       if (this.failDetails) return json({ error: { message: 'abgelehnt' } }, 400);
@@ -78,6 +79,7 @@ export class FakeSevdesk {
       if (path === '/ContactAddress' && !b.category?.id) return json({ error: { message: 'category required' } }, 400);
       const row = { ...b, id: String(this.nextId++), contact: { id: String(b.contact.id) }, country: b.country && { id: String(b.country.id) } };
       (path === '/ContactAddress' ? this.addresses : this.communicationWays).push(row);
+      if (this.loseCreateResponse.delete(path)) throw new TypeError('fetch failed');
       return json({ objects: row }, 201);
     }
     if (method === 'GET' && path === '/StaticCountry') {

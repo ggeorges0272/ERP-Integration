@@ -738,15 +738,32 @@ async function processCreateContact(db: DB, client: SevdeskClient, entry: Outbox
     if (err instanceof SevdeskError && err.retryable) throw err;
     logEvent(db, 'contact.warning', `${what} für Kontakt ${sevdeskId} nicht übernommen: ${(err as Error).message}`, { sevdeskId });
   };
+  // Write-Ahead: p.sent[x] steht vor dem Senden fest. Ist es beim nächsten Versuch gesetzt, ohne dass
+  // p.done[x] folgte, ging evtl. nur die Antwort verloren → erst nachsehen, ob der Teil schon da ist.
+  p.sent = p.sent ?? {};
+  const markSent = (key: string) => {
+    p.sent[key] = true;
+    save();
+  };
+  const same = (a?: string | null, b?: string | null) => (a ?? '').trim().toLowerCase() === (b ?? '').trim().toLowerCase();
   if ((input.street || input.zip || input.city) && !p.done.address) {
     try {
-      await client.createContactAddress(sevdeskId, {
-        street: input.street,
-        zip: input.zip,
-        city: input.city,
-        countryId: input.countryId ?? '1',
-        categoryId: await addressCategoryId(client),
-      });
+      const exists =
+        p.sent.address &&
+        (await client.listAddressesOf(sevdeskId)).some(
+          (a) => same(a.street, input.street) && same(a.zip, input.zip) && same(a.city, input.city),
+        );
+      if (!exists) {
+        const categoryId = await addressCategoryId(client);
+        markSent('address');
+        await client.createContactAddress(sevdeskId, {
+          street: input.street,
+          zip: input.zip,
+          city: input.city,
+          countryId: input.countryId ?? '1',
+          categoryId,
+        });
+      }
     } catch (e) {
       warn('Adresse', e);
     }
@@ -762,7 +779,13 @@ async function processCreateContact(db: DB, client: SevdeskClient, entry: Outbox
   for (const [type, value] of ways) {
     if (!value || p.done[type]) continue;
     try {
-      await client.createCommunicationWay(sevdeskId, type, value);
+      const exists =
+        p.sent[type] &&
+        (await client.listCommunicationWaysOf(sevdeskId)).some((w) => same(w.type, type) && same(w.value, value));
+      if (!exists) {
+        markSent(type);
+        await client.createCommunicationWay(sevdeskId, type, value);
+      }
     } catch (e) {
       warn(type, e);
     }
