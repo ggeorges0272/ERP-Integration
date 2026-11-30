@@ -2,6 +2,7 @@
 
 Projekt: lokale Electron-App (TypeScript, SQLite), die SevDesk um ERP-Funktionen erweitert.
 Sprache der Oberfläche, Fehlermeldungen und Doku: Deutsch.
+Aufbau und Abläufe für Entwickler: `docs/ENTWICKLUNG.md`.
 
 ## Befehle
 

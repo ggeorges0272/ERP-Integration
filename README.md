@@ -37,8 +37,10 @@ Projektaufbau:
 | `src/core` | Fachlogik ohne Electron: Datenbank, Einkauf, Sync, PDF, Lizenz, SevDesk-Client |
 | `src/core/sevdesk/client.ts` | **einzige** Stelle mit SevDesk-API-Aufrufen |
 | `src/main` | Electron-Hauptprozess und Preload (IPC-Brücke) |
-| `src/renderer` | Oberfläche (HTML/CSS/TypeScript ohne Framework) |
+| `src/renderer` | Oberfläche (HTML/CSS/TypeScript ohne Framework): `views/` je Bereich, `ui/` Bausteine |
 | `tests` | Vitest-Tests, `fakeSevdesk.ts` simuliert die API |
+
+Ausführlich für Entwickler (Architektur, neue Funktionen, Debuggen): [docs/ENTWICKLUNG.md](docs/ENTWICKLUNG.md).
 
 ## Erste Schritte in der App
 
