@@ -4,6 +4,7 @@ import * as po from './purchasing';
 import * as pj from './projects';
 import * as sc from './schedule';
 import * as mail from './mail';
+import { extractPdfLines, matchSupplier, parseQuoteText } from './quoteParser';
 import { outboxSummary, retryFailed } from './outbox';
 import {
   companyKeysFromSevdesk,
@@ -280,6 +281,15 @@ export class ErpService {
     const message = await this.orderMessage(id, input);
     mail.markOrderMailed(this.db, id, 'draft', message.to);
     return { eml: mail.buildEml(message), fileName: mail.orderPdfName(po.getOrder(this.db, id).number).replace(/\.pdf$/, '.eml') };
+  }
+
+  /** Liest ein Lieferantenangebot (PDF) und schlägt Kopfdaten, Lieferant und Positionen vor. */
+  async parseQuote(file: string) {
+    if (!/\.pdf$/i.test(file)) throw new Error('Auslesen geht nur bei PDF-Angeboten');
+    const lines = await extractPdfLines(readFileSync(file));
+    const parsed = parseQuoteText(lines);
+    const supplier = matchSupplier(lines, md.listSuppliers(this.db).filter((s) => !s.deleted_in_sevdesk));
+    return { ...parsed, supplier_id: supplier?.id ?? null, supplier_name: supplier?.name ?? null };
   }
 
   setSmtpPassword(password: string): void {

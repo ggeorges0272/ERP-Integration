@@ -132,6 +132,13 @@ app.whenReady().then(() => {
 
   ipcMain.handle('erp:pickQuoteFile', (e) => pickAndCopy(e, 'Angebot des Lieferanten wählen', 'angebote', QUOTE_EXT));
 
+  // Angebot auslesen: nur PDFs aus dem Datenordner (dorthin kopiert beim Hochladen).
+  ipcMain.handle('erp:parseQuote', async (_e, file: string) => {
+    const full = resolve(String(file ?? ''));
+    if (!full.startsWith(resolve(dataDir) + sep)) throw new Error('Datei liegt nicht im Datenordner');
+    return service.parseQuote(full);
+  });
+
   // Bestell-Mail als Entwurf: .eml im Datenordner ablegen und im Standard-Mailprogramm öffnen.
   ipcMain.handle('erp:openOrderMailDraft', async (_e, orderId: number, input: { to: string; cc: string; subject: string; body: string }) => {
     const { eml, fileName } = await service.orderMailEml(orderId, input);

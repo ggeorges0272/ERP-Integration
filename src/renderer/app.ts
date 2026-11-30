@@ -8,6 +8,7 @@ interface ErpBridge {
   pickQuoteFile(): Promise<string | null>;
   attachQuote(orderId: number): Promise<any>;
   pickConfirmationFile(): Promise<string | null>;
+  parseQuote(file: string): Promise<any>;
   openOrderMailDraft(orderId: number, input: { to: string; cc: string; subject: string; body: string }): Promise<string>;
   openDataFile(file: string): Promise<boolean>;
   pickOrderLogo(): Promise<string | null>;
@@ -438,9 +439,42 @@ function orderEditor(order: any | null, suppliers: any[], articles: any[], proje
   let quoteFile: string | null = order?.quote_file ?? pendingQuoteFile;
   pendingQuoteFile = null;
   const quoteBox = h('span', {}, quoteLink(quoteFile));
+  const parseNote = h('div', {});
+  const parseBtn = h('button', { class: 'secondary', hidden: !/\.pdf$/i.test(quoteFile ?? ''), onclick: () => void readQuote() }, 'Positionen aus Angebot übernehmen');
   const pickQuote = async () => {
     const f = await run(() => api.pickQuoteFile());
-    if (f) { quoteFile = f; quoteBox.replaceChildren(quoteLink(f)); }
+    if (!f) return;
+    quoteFile = f;
+    quoteBox.replaceChildren(quoteLink(f));
+    parseBtn.hidden = !/\.pdf$/i.test(f);
+    if (!parseBtn.hidden) await readQuote();
+  };
+  /** Angebots-PDF auslesen und leere Felder bzw. Positionen vorschlagen. */
+  const readQuote = async () => {
+    if (!quoteFile) return;
+    const q = await run(() => api.parseQuote(quoteFile!));
+    if (!q) return;
+    const filled: string[] = [];
+    if (q.quote_number && !header.quote_number.value) { header.quote_number.value = q.quote_number; filled.push('Angebots-Nr.'); }
+    if (q.quote_date && !(header.quote_date as HTMLInputElement).value) { (header.quote_date as HTMLInputElement).value = q.quote_date; filled.push('Datum'); }
+    if (q.supplier_id && !order && String(q.supplier_id) !== supplier.value) {
+      supplier.value = String(q.supplier_id);
+      await onSupplier(true);
+      filled.push(`Lieferant ${q.supplier_name}`);
+    }
+    if (q.lines.length) {
+      // Nur eine leere Startzeile? Dann ersetzen, sonst anhängen.
+      const rows = [...tbody.querySelectorAll('tr')];
+      const blank = rows.length === 1 && !(rows[0].querySelector('[data-f=desc]') as HTMLInputElement).value;
+      if (blank) rows[0].remove();
+      q.lines.forEach((l: any) => addLine({ ...l, unit: l.unit ?? 'Stk.' }));
+      filled.push(`${q.lines.length} Position${q.lines.length === 1 ? '' : 'en'}`);
+    }
+    const sum = q.lines.reduce((s: number, l: any) => s + l.total_net, 0);
+    parseNote.replaceChildren(h('div', { class: `notice ${q.warnings.length ? 'warn' : 'ok'}` },
+      filled.length ? h('div', {}, `Aus dem Angebot übernommen: ${filled.join(', ')}.`) : h('div', {}, 'Nichts Neues übernommen.'),
+      q.lines.length > 0 && h('div', { class: 'small' }, `Summe der Positionen ${eur(sum)}${q.net_total !== null ? ` · Angebot netto ${eur(q.net_total)}` : ''}. Bitte prüfen.`),
+      q.warnings.map((w: string) => h('div', { class: 'small' }, '⚠ ' + w))));
   };
   const autoFilled = new Map<string, string>();
   // Lieferantenwechsel: Ansprechpartner laden und leere Felder mit Werten der letzten Bestellung füllen.
@@ -450,6 +484,7 @@ function orderEditor(order: any | null, suppliers: any[], articles: any[], proje
     const [persons, defaults] = await Promise.all([
       api.call<string[]>('supplierContactPersons', id), api.call<Record<string, string>>('orderDefaults', id),
     ]);
+    if (Number(supplier.value) !== id) return; // inzwischen anderer Lieferant gewählt (z. B. aus dem Angebot erkannt)
     personsList.replaceChildren(...persons.map((p) => h('option', { value: p })));
     if (!fillDefaults) return;
     // Automatisch gesetzte Werte des vorigen Lieferanten ersetzen; von Hand geänderte Felder bleiben.
@@ -509,6 +544,8 @@ function orderEditor(order: any | null, suppliers: any[], articles: any[], proje
     recalc();
   };
   (order?.lines?.length ? order.lines : [{}]).forEach(addLine);
+  // „Bestellung aus Angebot“ mit PDF: gleich auslesen.
+  if (!order && /\.pdf$/i.test(quoteFile ?? '')) void readQuote();
 
   const collect = () => ({
     supplier_id: Number(supplier.value),
@@ -537,7 +574,9 @@ function orderEditor(order: any | null, suppliers: any[], articles: any[], proje
     h('h1', {}, order ? 'Bestellung (Entwurf)' : 'Neue Bestellung'),
     h('p', { class: 'muted small' }, 'Die fortlaufende Bestellnummer wird beim Bestellen vergeben, damit gelöschte Entwürfe keine Lücken hinterlassen.'),
     h('div', { class: 'card' }, h('h2', { class: 'mt0' }, 'Angebot des Lieferanten'),
-      h('div', { class: 'toolbar' }, h('button', { class: 'secondary', onclick: pickQuote }, quoteFile ? 'Anderes Angebot wählen' : 'Angebot hochladen'), quoteBox),
+      h('div', { class: 'toolbar' }, h('button', { class: 'secondary', onclick: pickQuote }, quoteFile ? 'Anderes Angebot wählen' : 'Angebot hochladen'), quoteBox,
+        h('div', { class: 'spacer' }), parseBtn),
+      parseNote,
       h('div', { class: 'form mt' }, field('Angebots-Nr.', header.quote_number), field('Angebot vom', header.quote_date))),
     h('div', { class: 'card' }, h('h2', { class: 'mt0' }, 'Lieferant'),
       h('div', { class: 'form' }, field('Lieferant', supplier), field('z. Hd. (Ansprechpartner)', contactPerson), personsList,

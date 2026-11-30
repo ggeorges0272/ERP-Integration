@@ -1,0 +1,75 @@
+import { describe, expect, it } from 'vitest';
+import PDFDocument from 'pdfkit';
+import { extractPdfLines, matchSupplier, parseAmount, parseQuoteText } from '../src/core/quoteParser';
+
+/** Typisches Angebot als PDF: Kopf, Tabelle mit Langtexten, Summen. */
+function samplePdf(): Promise<Buffer> {
+  return new Promise((resolve) => {
+    const doc = new PDFDocument({ size: 'A4', margin: 50 });
+    const chunks: Buffer[] = [];
+    doc.on('data', (c: Buffer) => chunks.push(c));
+    doc.on('end', () => resolve(Buffer.concat(chunks)));
+    doc.font('Helvetica').fontSize(9);
+    doc.text('Vinyas Mechanical Engineering GmbH · Industriestr. 5 · 28857 Syke', 50, 50);
+    doc.text('robotegg GmbH', 50, 90).text('Musterweg 1', 50, 102).text('49406 Barnstorf', 50, 114);
+    doc.fontSize(14).text('Angebot', 50, 160);
+    doc.fontSize(9).text('Angebots-Nr.: 2026-30192', 350, 160).text('Datum: 20.11.2026', 350, 172).text('Kunden-Nr.: 10023', 350, 184);
+    const cols = [50, 80, 150, 360, 400, 440, 500];
+    const row = (y: number, v: string[]) => v.forEach((t, i) => doc.text(t, cols[i], y, { lineBreak: false }));
+    row(220, ['Pos.', 'Art.-Nr.', 'Bezeichnung', 'Menge', 'Einh.', 'EP €', 'GP €']);
+    row(240, ['1', 'VM-4711', 'Schweißvorrichtung Ecksäule Typ IV', '2', 'Stk', '17.500,00', '35.000,00']);
+    doc.text('- Grundplatte S355, gefräst', 150, 252).text('- inkl. Spanntechnik', 150, 264);
+    row(284, ['2', 'VM-0815', 'Konstruktion und Dokumentation', '12', 'h', '85,00', '1.020,00']);
+    row(304, ['3', '', 'Verpackung pauschal', '1', 'psch', '150,00', '150,00']);
+    doc.text('Summe netto', 360, 340).text('36.170,00', 500, 340);
+    doc.text('zzgl. 19 % MwSt.', 360, 352).text('6.872,30', 500, 352);
+    doc.text('Lieferzeit: KW 04 2027', 50, 400);
+    doc.end();
+  });
+}
+
+describe('Angebot auslesen', () => {
+  it('erkennt Zahlen in deutscher und englischer Schreibweise', () => {
+    expect(parseAmount('1.234,56')).toBe(1234.56);
+    expect(parseAmount('1,234.56')).toBe(1234.56);
+    expect(parseAmount('35.000')).toBe(35000);
+    expect(parseAmount('2,5')).toBe(2.5);
+    expect(parseAmount('17.500,00 €')).toBe(17500);
+    expect(parseAmount('KW 4')).toBeNull();
+  });
+
+  it('liest Nummer, Datum, Positionen mit Langtext und Summe aus einem PDF', async () => {
+    const lines = await extractPdfLines(await samplePdf());
+    const q = parseQuoteText(lines);
+    expect(q.quote_number).toBe('2026-30192');
+    expect(q.quote_date).toBe('2026-11-20');
+    expect(q.net_total).toBe(36170);
+    expect(q.warnings).toEqual([]);
+    expect(q.lines).toEqual([
+      { position: 1, part_number: 'VM-4711', description: 'Schweißvorrichtung Ecksäule Typ IV', long_text: '- Grundplatte S355, gefräst\n- inkl. Spanntechnik',
+        quantity: 2, unit: 'Stk', unit_price_net: 17500, total_net: 35000 },
+      { position: 2, part_number: 'VM-0815', description: 'Konstruktion und Dokumentation', long_text: null, quantity: 12, unit: 'h', unit_price_net: 85, total_net: 1020 },
+      { position: 3, part_number: null, description: 'Verpackung pauschal', long_text: null, quantity: 1, unit: 'psch', unit_price_net: 150, total_net: 150 },
+    ]);
+    expect(matchSupplier(lines, [{ id: 1, name: 'Festo AG' }, { id: 2, name: 'Vinyas Mechanical Engineering GmbH' }])?.id).toBe(2);
+  });
+
+  it('übernimmt nur Zeilen, deren Rechnung aufgeht, und warnt bei Abweichung zur Summe', () => {
+    const q = parseQuoteText([
+      'Angebot AN-1042 vom 03.11.2026',
+      'Pos  Bezeichnung  Menge  Preis  Rabatt  Gesamt',
+      '10   Pneumatikzylinder DSBC-50-100   8 Stück   185,00 €   10 %   1.332,00 €',
+      '20   Ventilinsel   1   800,00   900,00', // Rechnung geht nicht auf → nicht übernehmen
+      'Nettobetrag   2.232,00 €',
+    ]);
+    expect(q.quote_number).toBe('AN-1042');
+    expect(q.quote_date).toBe('2026-11-03');
+    expect(q.lines).toHaveLength(1);
+    expect(q.lines[0]).toMatchObject({ position: 10, description: 'Pneumatikzylinder DSBC-50-100', quantity: 8, unit: 'Stück', unit_price_net: 166.5, total_net: 1332 });
+    expect(q.warnings[0]).toMatch(/1332,00 €.*2232,00 €/);
+  });
+
+  it('meldet Scans ohne Text', () => {
+    expect(parseQuoteText(['', ' ']).warnings[0]).toMatch(/Scan/);
+  });
+});
