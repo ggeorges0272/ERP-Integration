@@ -832,23 +832,91 @@ function scalar(v: unknown): string | undefined {
  * Übernimmt die Firmendaten aus SevDesk (dort führend) in die Einstellungen. Zusätzlich werden alle
  * einfachen Felder des SevClient-Objekts gespeichert, damit die Einstellungsseite sie vollständig zeigen kann.
  */
+/** Kürzel der Rechtsform, wie SevDesk sie liefert, als Klartext. Unbekannte Kürzel bleiben, wie sie sind. */
+const LEGAL_FORMS: Record<string, string> = {
+  EU: 'Einzelunternehmen',
+  EK: 'Eingetragener Kaufmann (e. K.)',
+  FB: 'Freiberufler',
+  FREIBERUFLER: 'Freiberufler',
+  GBR: 'GbR',
+  GMBH: 'GmbH',
+  UG: 'UG (haftungsbeschränkt)',
+  AG: 'AG',
+  KG: 'KG',
+  OHG: 'OHG',
+  GMBHCOKG: 'GmbH & Co. KG',
+  PARTG: 'Partnerschaftsgesellschaft',
+  EV: 'Verein (e. V.)',
+};
+
+export function legalFormLabel(code: string): string {
+  return LEGAL_FORMS[code.replace(/[^a-z]/gi, '').toUpperCase()] ?? code;
+}
+
+/** Einstellungen, deren Wert aus SevDesk kommt und daher auf der Einstellungsseite gesperrt ist. */
+export function companyKeysFromSevdesk(db: DB): string[] {
+  const stored = getSetting(db, 'company_sevdesk_keys');
+  if (stored !== undefined) {
+    try {
+      const v = JSON.parse(stored || '[]');
+      return Array.isArray(v) ? v.map(String) : [];
+    } catch {
+      return [];
+    }
+  }
+  // Ältere Installationen kennen die Herkunft noch nicht: aus dem letzten SevClient-Abzug ableiten.
+  let snap: Record<string, string> = {};
+  try {
+    snap = JSON.parse(getSetting(db, 'sevclient_fields') || '{}');
+  } catch {
+    /* ignorieren */
+  }
+  const keys = Object.entries(COMPANY_FIELDS)
+    .filter(([, candidates]) => candidates.some((k) => snap[k]))
+    .map(([key]) => key);
+  if (snap.addressZip || snap.addressCity) keys.push('company_zip_city');
+  if (snap.addressCountry) keys.push('company_country');
+  return keys.sort();
+}
+
+/**
+ * Übernimmt die Firmendaten aus SevDesk (dort führend) in die Einstellungen. Zusätzlich werden alle
+ * einfachen Felder des SevClient-Objekts gespeichert, damit die Einstellungsseite sie vollständig zeigen kann.
+ */
 export function applyCompanySettings(db: DB, c: Record<string, unknown>): void {
-  // Liefert SevDesk ein Feld, gilt sein Wert – auch leer (dann wird der lokale Wert gelöscht).
-  // Kennt die Antwort keines der möglichen Felder, bleibt der lokale Wert unverändert.
+  const before = new Set(companyKeysFromSevdesk(db));
+  const fromSev = new Set(before);
+  // Hat SevDesk einen Wert, gilt er und das Feld ist lokal gesperrt. Liefert SevDesk ein Feld leer, wird ein
+  // früher aus SevDesk übernommener Wert gelöscht; ein lokal gepflegter Wert (etwa Fax oder Finanzamt, die
+  // SevDesk nicht kennt) bleibt dagegen erhalten und änderbar. Fehlt das Feld ganz, bleibt alles, wie es ist.
+  const apply = (key: string, present: boolean, value: string | undefined) => {
+    if (!present) return;
+    if (value) {
+      setSetting(db, key, value);
+      fromSev.add(key);
+    } else if (before.has(key)) {
+      setSetting(db, key, '');
+      fromSev.delete(key);
+    }
+  };
   for (const [key, candidates] of Object.entries(COMPANY_FIELDS)) {
     const present = candidates.filter((k) => k in c);
-    if (!present.length) continue;
-    setSetting(db, key, present.map((k) => scalar(c[k])).find(Boolean) ?? '');
+    let value = present.map((k) => scalar(c[k])).find(Boolean);
+    if (value && key === 'company_legal_form') value = legalFormLabel(value);
+    apply(key, present.length > 0, value);
   }
-  if ('addressZip' in c || 'addressCity' in c) {
-    setSetting(db, 'company_zip_city', [scalar(c.addressZip), scalar(c.addressCity)].filter(Boolean).join(' '));
-  }
+  apply(
+    'company_zip_city',
+    'addressZip' in c || 'addressCity' in c,
+    [scalar(c.addressZip), scalar(c.addressCity)].filter(Boolean).join(' ') || undefined,
+  );
   if ('addressCountry' in c) {
     const countryId =
       c.addressCountry && typeof c.addressCountry === 'object' ? scalar((c.addressCountry as { id?: unknown }).id) : undefined;
     const name = countryId ? countries(db).find((x) => x.id === countryId)?.name : '';
-    if (name !== undefined) setSetting(db, 'company_country', name); // unbekannte ID: alten Namen behalten
+    if (name !== undefined) apply('company_country', true, name); // unbekannte ID: alten Namen behalten
   }
+  setSetting(db, 'company_sevdesk_keys', JSON.stringify([...fromSev].sort()));
   const raw: Record<string, string> = {};
   for (const [k, v] of Object.entries(c)) {
     if (HIDDEN_SEVCLIENT_FIELDS.has(k)) continue;

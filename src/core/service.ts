@@ -3,6 +3,7 @@ import * as md from './masterdata';
 import * as po from './purchasing';
 import { outboxSummary, retryFailed } from './outbox';
 import {
+  companyKeysFromSevdesk,
   contactCategories,
   countries,
   createContact,
@@ -77,6 +78,7 @@ export class ErpService {
     hasToken: boolean;
     companyFromSevdesk: string;
     sevclientFields: Record<string, string>;
+    companyLockedKeys: string[];
   } {
     const out = {} as Record<EditableSetting, string>;
     for (const k of EDITABLE_SETTINGS) out[k] = getSetting(this.db, k) ?? '';
@@ -91,15 +93,16 @@ export class ErpService {
       hasToken: Boolean(this.tokens.get()),
       companyFromSevdesk: getSetting(this.db, 'company_from_sevdesk') || '',
       sevclientFields,
+      companyLockedKeys: companyKeysFromSevdesk(this.db),
     };
   }
 
   saveSettings(values: Partial<Record<EditableSetting, string>>): void {
     // Firmendaten aus SevDesk sind führend und werden nicht von der Einstellungsseite überschrieben.
-    const companyLocked = Boolean(getSetting(this.db, 'company_from_sevdesk'));
+    const locked = new Set(companyKeysFromSevdesk(this.db));
     for (const [k, v] of Object.entries(values)) {
       if (!(EDITABLE_SETTINGS as readonly string[]).includes(k)) throw new Error(`Unbekannte Einstellung ${k}`);
-      if (companyLocked && k.startsWith('company_')) continue;
+      if (locked.has(k)) continue;
       setSetting(this.db, k, String(v ?? '').trim());
     }
   }

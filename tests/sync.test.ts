@@ -571,4 +571,39 @@ describe('Einstellungen', () => {
     expect(getSetting(db, 'company_name')).toBe('RoboTeGG');
     expect(getSetting(db, 'order_prefix')).toBe('B');
   });
+
+  it('leitet die Herkunft bei älteren Installationen aus dem letzten Abzug ab', async () => {
+    const { getSetting, setSetting } = await import('../src/core/db');
+    fake.sevClient = { name: 'RoboTeGG', bankIban: 'DE00 1234' };
+    await pullFromSevdesk(db, client);
+    // Zustand wie vor diesem Update: Herkunftsliste fehlt
+    db.prepare("DELETE FROM settings WHERE key = 'company_sevdesk_keys'").run();
+    setSetting(db, 'company_tax_office', 'Olpe');
+    fake.sevClient = { name: 'RoboTeGG', bankIban: '', taxOffice: '' };
+    await pullFromSevdesk(db, client);
+    expect(getSetting(db, 'company_iban')).toBe('');
+    expect(getSetting(db, 'company_tax_office')).toBe('Olpe');
+  });
+
+  it('lässt Felder änderbar, die SevDesk leer liefert, und übersetzt die Rechtsform', async () => {
+    const { ErpService } = await import('../src/core/service');
+    const { getSetting } = await import('../src/core/db');
+    const service = new ErpService(db, { get: () => undefined, set: () => {} });
+    fake.sevClient = { name: 'RoboTeGG', formOfCompany: 'EU', contactFax: '', taxOffice: null };
+    await pullFromSevdesk(db, client);
+    expect(getSetting(db, 'company_legal_form')).toBe('Einzelunternehmen');
+    expect(service.getSettings().companyLockedKeys).toEqual(['company_legal_form', 'company_name']);
+
+    service.saveSettings({ company_fax: '02721 123', company_tax_office: 'Olpe', company_legal_form: 'GmbH' });
+    await pullFromSevdesk(db, client);
+    expect(getSetting(db, 'company_fax')).toBe('02721 123');
+    expect(getSetting(db, 'company_tax_office')).toBe('Olpe');
+    expect(getSetting(db, 'company_legal_form')).toBe('Einzelunternehmen');
+
+    // Trägt Georg das Fax später in SevDesk ein, gilt SevDesk und das Feld wird gesperrt
+    fake.sevClient = { ...fake.sevClient, contactFax: '02721 999' };
+    await pullFromSevdesk(db, client);
+    expect(getSetting(db, 'company_fax')).toBe('02721 999');
+    expect(service.getSettings().companyLockedKeys).toContain('company_fax');
+  });
 });
