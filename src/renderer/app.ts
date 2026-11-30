@@ -173,6 +173,8 @@ async function dashboardView() {
 
 /** Vor dem Öffnen einer neuen Bestellung gewähltes Projekt („Bestellung für dieses Projekt“). */
 let pendingProjectId: number | null = null;
+// Zuletzt aus SevDesk geladene Kundenbelege – überlebt das Neuzeichnen der Projektseite.
+let loadedProjectDocs: { projectId: number; docs: any[] } | null = null;
 
 function projectSelect(projects: any[], selected: number | null) {
   return h('select', { name: 'project_id' }, h('option', { value: '' }, '– kein Projekt –'),
@@ -215,8 +217,10 @@ async function projectsView() {
 async function projectDetailView(id: number | null) {
   const contacts = await api.call<any[]>('listContacts');
   // Kunden: Firmen und Privatpersonen; Ansprechpartner einer Firma (Person mit übergeordnetem Kontakt) nicht.
-  const customers = contacts.filter((c) => !c.deleted_in_sevdesk && !(c.is_person && c.parent_sevdesk_id) && c.category_id !== '2');
   const p = id ? await api.call('getProject', id) : null;
+  // Der bereits zugeordnete Kunde bleibt wählbar, auch wenn er in SevDesk gelöscht oder umkategorisiert wurde.
+  const customers = contacts.filter((c) => c.id === p?.customer_contact_id
+    || (!c.deleted_in_sevdesk && !(c.is_person && c.parent_sevdesk_id) && c.category_id !== '2'));
   const name = h('input', { value: p?.name ?? '', placeholder: 'z. B. Schweißvorrichtungen Ecksäule' });
   const customer = h('select', {}, h('option', { value: '' }, '– Kunde wählen –'),
     customers.map((c) => h('option', { value: c.id, selected: p?.customer_contact_id === c.id }, `${c.name}${c.customer_number ? ' · ' + c.customer_number : ''}`)));
@@ -254,9 +258,14 @@ async function projectDetailView(id: number | null) {
       h('td', {}, h('button', { class: 'danger small-btn', title: 'Verknüpfung lösen', onclick: async () => { if (await run(() => api.call('unlinkProjectDocument', d.id))) go('project', p.id); } }, '✕')));
   };
   const pickBox = h('div', {});
+  // Laden aktualisiert auch die verknüpften Belege – danach die ganze Seite neu zeichnen, damit Tabelle und Kennzahlen stimmen.
   const loadDocs = async () => {
     const docs = await run(() => api.call<any[]>('projectDocuments', p.id), 'Belege aus SevDesk geladen');
     if (!docs) return;
+    loadedProjectDocs = { projectId: p.id, docs };
+    go('project', p.id);
+  };
+  const showDocs = (docs: any[]) => {
     const free = docs.filter((d) => !d.linked);
     pickBox.replaceChildren(free.length
       ? h('table', {}, h('thead', {}, h('tr', {}, h('th', {}, 'Art'), h('th', {}, 'Nummer'), h('th', {}, 'Datum'), h('th', { class: 'num' }, 'Netto'), h('th', {}))),
@@ -266,6 +275,12 @@ async function projectDetailView(id: number | null) {
             : h('button', { class: 'secondary small-btn', onclick: async () => { if (await run(() => api.call('linkProjectDocument', p.id, d))) go('project', p.id); } }, 'Zuordnen'))))))
       : h('p', { class: 'muted small' }, 'Keine weiteren Belege dieses Kunden in SevDesk.'));
   };
+  const cached = loadedProjectDocs?.projectId === p.id ? loadedProjectDocs : null;
+  loadedProjectDocs = cached;
+  if (cached) {
+    const linkedKeys = new Set(p.documents.map((d: any) => `${d.sevdesk_type}:${d.sevdesk_id}`));
+    showDocs(cached.docs.map((d) => ({ ...d, linked: linkedKeys.has(`${d.sevdesk_type}:${d.sevdesk_id}`) })));
+  }
 
   // Weitere Kosten
   const costDate = h('input', { type: 'date', value: today() });
