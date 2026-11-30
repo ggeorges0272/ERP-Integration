@@ -7,6 +7,11 @@ interface ErpBridge {
   pickInvoiceFile(): Promise<string | null>;
   pickQuoteFile(): Promise<string | null>;
   attachQuote(orderId: number): Promise<any>;
+  pickConfirmationFile(): Promise<string | null>;
+  parseQuote(file: string): Promise<any>;
+  previewDeliveryNotePdf(id: number): Promise<boolean>;
+  saveDeliveryNotePdf(id: number): Promise<string | null>;
+  openOrderMailDraft(orderId: number, input: { to: string; cc: string; subject: string; body: string }): Promise<string>;
   openDataFile(file: string): Promise<boolean>;
   pickOrderLogo(): Promise<string | null>;
   clearOrderLogo(): Promise<boolean>;
@@ -43,13 +48,28 @@ function h<K extends keyof HTMLElementTagNameMap>(
 const eur = (n: number) => (n ?? 0).toLocaleString('de-DE', { style: 'currency', currency: 'EUR' });
 const num = (n: number) => (n ?? 0).toLocaleString('de-DE', { maximumFractionDigits: 3 });
 const deDate = (iso?: string | null) => (iso ? iso.slice(0, 10).split('-').reverse().join('.') : '–');
-const today = () => new Date().toISOString().slice(0, 10);
+// Lokales Kalenderdatum (nicht UTC), passend zu isoToday() im Kern – sonst kurz nach Mitternacht „gestern“.
+const today = () => {
+  const d = new Date();
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+};
 
 const STATUS: Record<string, string> = {
   draft: 'Entwurf', ordered: 'Bestellt', partially_received: 'Teilweise geliefert', received: 'Geliefert',
-  cancelled: 'Storniert', open: 'Offen', pending: 'Wartet', unclear: 'Unklar – bitte prüfen', transferred: 'In SevDesk', failed: 'Fehler', done: 'Erledigt',
+  cancelled: 'Storniert', issued: 'Ausgestellt', open: 'Offen', pending: 'Wartet', unclear: 'Unklar – bitte prüfen', transferred: 'In SevDesk', failed: 'Fehler', done: 'Erledigt',
 };
 const badge = (s: string) => h('span', { class: `badge ${s}` }, STATUS[s] ?? s);
+const DELIVERY: Record<string, string> = {
+  overdue: 'Überfällig', unconfirmed: 'AB fehlt', due_soon: 'Bald fällig', no_date: 'Kein Termin', ok: 'Im Plan', closed: 'Abgeschlossen',
+};
+const DUE_SOURCE: Record<string, string> = { confirmed: 'bestätigt', requested: 'Wunschtermin', week: 'aus Lieferwoche' };
+/** Termin mit Ampel, z. B. „12.01.2027 · Überfällig (3 Tage)“. */
+function deliveryCell(d: { state: string; due_date: string | null; due_source: string | null; days_until: number | null; delivery_time?: string | null }) {
+  const late = d.state === 'overdue' && d.days_until !== null ? ` (${-d.days_until} ${d.days_until === -1 ? 'Tag' : 'Tage'})` : '';
+  // Ohne errechenbares Datum den Freitext zeigen (z. B. „2 Wochen nach Auftrag“).
+  return h('span', { class: 'nowrap' }, d.due_date ? deDate(d.due_date) + ' ' : d.delivery_time ? d.delivery_time + ' ' : '',
+    d.state !== 'closed' && h('span', { class: `badge ${d.state}`, title: d.due_source ? DUE_SOURCE[d.due_source] : '' }, DELIVERY[d.state] + late));
+}
 const deletedHint = (x: { deleted_in_sevdesk?: number }) => (x.deleted_in_sevdesk ? ' (in SevDesk gelöscht)' : '');
 
 let toastTimer: number | undefined;
@@ -77,6 +97,12 @@ function field(label: string, input: HTMLElement) {
   return h('label', {}, label, input);
 }
 
+/** Feld über die volle Breite eines Formularrasters. */
+function wide<T extends HTMLElement>(el: T): T {
+  el.classList.add('wide');
+  return el;
+}
+
 function readForm(root: HTMLElement): Record<string, string> {
   const out: Record<string, string> = {};
   root.querySelectorAll<HTMLInputElement>('[name]').forEach((el) => (out[el.name] = el.value));
@@ -92,6 +118,8 @@ const views: Record<string, { label: string; render: View }> = {
   dashboard: { label: 'Übersicht', render: dashboardView },
   projects: { label: 'Projekte', render: projectsView },
   orders: { label: 'Bestellungen', render: ordersView },
+  deliveries: { label: 'Liefertermine', render: deliveriesView },
+  deliverynotes: { label: 'Lieferscheine', render: deliveryNotesView },
   invoices: { label: 'Lieferantenrechnungen', render: invoicesView },
   articles: { label: 'Artikel & Lager', render: articlesView },
   contacts: { label: 'Kontakte', render: contactsView },
@@ -105,7 +133,8 @@ async function go(view: string, params?: any) {
   document.querySelectorAll('nav a').forEach((a) => a.classList.toggle('active', (a as HTMLElement).dataset.view === view));
   const main = document.getElementById('main')!;
   const content = await run(() =>
-    view === 'order' ? orderDetailView(params) : view === 'project' ? projectDetailView(params) : views[view].render(params));
+    view === 'order' ? orderDetailView(params) : view === 'project' ? projectDetailView(params)
+      : view === 'deliverynote' ? deliveryNoteView(params) : views[view].render(params));
   if (content) main.replaceChildren(content);
 }
 
@@ -137,11 +166,12 @@ async function refreshFooter() {
 // ---------------------------------------------------------------------------
 
 async function dashboardView() {
-  const [orders, low, sync, settings] = await Promise.all([
+  const [orders, low, sync, settings, schedule] = await Promise.all([
     api.call<any[]>('listOrders'),
     api.call<any[]>('articlesBelowMinStock'),
     api.call('syncStatus'),
     api.call('getSettings'),
+    api.call('deliverySchedule'),
   ]);
   const open = orders.filter((o) => o.status === 'ordered' || o.status === 'partially_received');
   const stat = (value: string | number, label: string) => h('div', { class: 'card stat' }, h('div', { class: 'value' }, value), h('div', { class: 'label' }, label));
@@ -157,6 +187,11 @@ async function dashboardView() {
       stat(eur(open.reduce((s, o) => s + o.total_net, 0)), 'offenes Bestellvolumen (netto)'),
       stat(low.length, 'Artikel unter Mindestbestand'),
       stat(sync.pending + sync.failed, 'Vorgänge warten auf SevDesk')),
+    (schedule.counts.overdue > 0 || schedule.counts.unconfirmed > 0) && h('div', { class: 'grid' },
+      h('div', { class: `card stat clickable ${schedule.counts.overdue ? 'alert' : ''}`, onclick: () => go('deliveries') },
+        h('div', { class: 'value' }, schedule.counts.overdue), h('div', { class: 'label' }, 'überfällige Lieferungen')),
+      h('div', { class: 'card stat clickable', onclick: () => go('deliveries') },
+        h('div', { class: 'value' }, schedule.counts.unconfirmed), h('div', { class: 'label' }, 'Bestellungen ohne Auftragsbestätigung'))),
     h('h2', {}, 'Offene Bestellungen'),
     ordersTable(open),
     low.length > 0 && h('div', {},
@@ -303,13 +338,18 @@ async function projectDetailView(id: number | null) {
         'Belege des Kunden aus SevDesk laden'), !p.customer_sevdesk_id && h('span', { class: 'muted small' }, 'Erst einen Kunden aus SevDesk wählen.')),
       pickBox),
     h('div', { class: 'card' }, h('h2', { class: 'mt0' }, 'Bestellungen'),
-      p.orders.length ? h('table', {}, h('thead', {}, h('tr', {}, h('th', {}, 'Nummer'), h('th', {}, 'Lieferant'), h('th', {}, 'Status'), h('th', {}, 'Bestellt am'), h('th', { class: 'num' }, 'Netto'), h('th', { class: 'num' }, 'Berechnet'))),
+      p.orders.length ? h('table', {}, h('thead', {}, h('tr', {}, h('th', {}, 'Nummer'), h('th', {}, 'Lieferant'), h('th', {}, 'Status'), h('th', {}, 'Bestellt am'), h('th', {}, 'Liefertermin'), h('th', { class: 'num' }, 'Netto'), h('th', { class: 'num' }, 'Berechnet'))),
         h('tbody', {}, p.orders.map((o: any) => h('tr', { class: 'clickable', onclick: () => go('order', o.id) }, h('td', {}, o.number), h('td', {}, o.supplier_name), h('td', {}, badge(o.status)),
-          h('td', {}, deDate(o.order_date)), h('td', { class: 'num' }, eur(o.total_net)), h('td', { class: 'num' }, eur(o.invoiced_net))))))
+          h('td', {}, deDate(o.order_date)), h('td', {}, o.status === 'draft' ? '–' : deliveryCell(o)), h('td', { class: 'num' }, eur(o.total_net)), h('td', { class: 'num' }, eur(o.invoiced_net))))))
         : h('p', { class: 'muted small' }, 'Noch keine Bestellungen zugeordnet.'),
       h('div', { class: 'toolbar mt' }, h('button', { class: 'secondary', onclick: () => { pendingProjectId = p.id; go('order', null); } }, '+ Bestellung für dieses Projekt')),
       p.supplierInvoices.length > 0 && h('div', {}, h('h3', {}, 'Lieferantenrechnungen'),
         h('ul', {}, p.supplierInvoices.map((i: any) => h('li', {}, `${i.supplier_name} · ${i.invoice_number} vom ${deDate(i.invoice_date)}${i.order_number ? ' · zu ' + i.order_number : ''} · ${eur(i.sum_net)} netto`))))),
+    h('div', { class: 'card' }, h('h2', { class: 'mt0' }, 'Lieferscheine an den Kunden'),
+      p.deliveryNotes.length ? deliveryNotesTable(p.deliveryNotes, false) : h('p', { class: 'muted small' }, 'Noch keine Lieferscheine.'),
+      h('div', { class: 'toolbar mt' }, h('button', { class: 'secondary', disabled: !p.customer_contact_id,
+        onclick: () => { pendingDelivery = { projectId: p.id, customerId: p.customer_contact_id }; go('deliverynote', null); } }, '+ Lieferschein für dieses Projekt'),
+        !p.customer_contact_id && h('span', { class: 'muted small' }, 'Erst einen Kunden wählen.'))),
     h('div', { class: 'card' }, h('h2', { class: 'mt0' }, 'Weitere Kosten'),
       p.costs.length > 0 && h('table', {}, h('tbody', {}, p.costs.map((c: any) => h('tr', {}, h('td', {}, deDate(c.cost_date)), h('td', {}, c.description),
         h('td', { class: 'muted small' }, c.planned ? 'nur geplant' : ''), h('td', { class: 'num' }, eur(c.amount_net)),
@@ -338,7 +378,8 @@ function ordersTable(orders: any[]) {
     h('tbody', {}, orders.map((o) =>
       h('tr', { class: 'clickable', onclick: () => go('order', o.id) },
         h('td', {}, o.number), h('td', {}, o.supplier_name), h('td', { class: 'muted small' }, o.project_number ?? ''), h('td', {}, badge(o.status)), h('td', {}, deDate(o.order_date)),
-        h('td', {}, deDate(o.expected_date)), h('td', { class: 'num' }, eur(o.total_net))))));
+        h('td', {}, o.confirmed_date ? h('span', { title: 'vom Lieferanten bestätigt' }, `${deDate(o.confirmed_date)} ✓`) : (o.delivery_time || deDate(o.expected_date))),
+        h('td', { class: 'num' }, eur(o.total_net))))));
 }
 
 async function ordersView() {
@@ -413,9 +454,42 @@ function orderEditor(order: any | null, suppliers: any[], articles: any[], proje
   let quoteFile: string | null = order?.quote_file ?? pendingQuoteFile;
   pendingQuoteFile = null;
   const quoteBox = h('span', {}, quoteLink(quoteFile));
+  const parseNote = h('div', {});
+  const parseBtn = h('button', { class: 'secondary', hidden: !/\.pdf$/i.test(quoteFile ?? ''), onclick: () => void readQuote() }, 'Positionen aus Angebot übernehmen');
   const pickQuote = async () => {
     const f = await run(() => api.pickQuoteFile());
-    if (f) { quoteFile = f; quoteBox.replaceChildren(quoteLink(f)); }
+    if (!f) return;
+    quoteFile = f;
+    quoteBox.replaceChildren(quoteLink(f));
+    parseBtn.hidden = !/\.pdf$/i.test(f);
+    if (!parseBtn.hidden) await readQuote();
+  };
+  /** Angebots-PDF auslesen und leere Felder bzw. Positionen vorschlagen. */
+  const readQuote = async () => {
+    if (!quoteFile) return;
+    const q = await run(() => api.parseQuote(quoteFile!));
+    if (!q) return;
+    const filled: string[] = [];
+    if (q.quote_number && !header.quote_number.value) { header.quote_number.value = q.quote_number; filled.push('Angebots-Nr.'); }
+    if (q.quote_date && !(header.quote_date as HTMLInputElement).value) { (header.quote_date as HTMLInputElement).value = q.quote_date; filled.push('Datum'); }
+    if (q.supplier_id && !order && String(q.supplier_id) !== supplier.value) {
+      supplier.value = String(q.supplier_id);
+      await onSupplier(true);
+      filled.push(`Lieferant ${q.supplier_name}`);
+    }
+    if (q.lines.length) {
+      // Nur eine leere Startzeile? Dann ersetzen, sonst anhängen.
+      const rows = [...tbody.querySelectorAll('tr')];
+      const blank = rows.length === 1 && !(rows[0].querySelector('[data-f=desc]') as HTMLInputElement).value;
+      if (blank) rows[0].remove();
+      q.lines.forEach((l: any) => addLine({ ...l, unit: l.unit ?? 'Stk.' }));
+      filled.push(`${q.lines.length} Position${q.lines.length === 1 ? '' : 'en'}`);
+    }
+    const sum = q.lines.reduce((s: number, l: any) => s + l.total_net, 0);
+    parseNote.replaceChildren(h('div', { class: `notice ${q.warnings.length ? 'warn' : 'ok'}` },
+      filled.length ? h('div', {}, `Aus dem Angebot übernommen: ${filled.join(', ')}.`) : h('div', {}, 'Nichts Neues übernommen.'),
+      q.lines.length > 0 && h('div', { class: 'small' }, `Summe der Positionen ${eur(sum)}${q.net_total !== null ? ` · Angebot netto ${eur(q.net_total)}` : ''}. Bitte prüfen.`),
+      q.warnings.map((w: string) => h('div', { class: 'small' }, '⚠ ' + w))));
   };
   const autoFilled = new Map<string, string>();
   // Lieferantenwechsel: Ansprechpartner laden und leere Felder mit Werten der letzten Bestellung füllen.
@@ -425,6 +499,7 @@ function orderEditor(order: any | null, suppliers: any[], articles: any[], proje
     const [persons, defaults] = await Promise.all([
       api.call<string[]>('supplierContactPersons', id), api.call<Record<string, string>>('orderDefaults', id),
     ]);
+    if (Number(supplier.value) !== id) return; // inzwischen anderer Lieferant gewählt (z. B. aus dem Angebot erkannt)
     personsList.replaceChildren(...persons.map((p) => h('option', { value: p })));
     if (!fillDefaults) return;
     // Automatisch gesetzte Werte des vorigen Lieferanten ersetzen; von Hand geänderte Felder bleiben.
@@ -484,6 +559,8 @@ function orderEditor(order: any | null, suppliers: any[], articles: any[], proje
     recalc();
   };
   (order?.lines?.length ? order.lines : [{}]).forEach(addLine);
+  // „Bestellung aus Angebot“ mit PDF: gleich auslesen.
+  if (!order && /\.pdf$/i.test(quoteFile ?? '')) void readQuote();
 
   const collect = () => ({
     supplier_id: Number(supplier.value),
@@ -512,7 +589,9 @@ function orderEditor(order: any | null, suppliers: any[], articles: any[], proje
     h('h1', {}, order ? 'Bestellung (Entwurf)' : 'Neue Bestellung'),
     h('p', { class: 'muted small' }, 'Die fortlaufende Bestellnummer wird beim Bestellen vergeben, damit gelöschte Entwürfe keine Lücken hinterlassen.'),
     h('div', { class: 'card' }, h('h2', { class: 'mt0' }, 'Angebot des Lieferanten'),
-      h('div', { class: 'toolbar' }, h('button', { class: 'secondary', onclick: pickQuote }, quoteFile ? 'Anderes Angebot wählen' : 'Angebot hochladen'), quoteBox),
+      h('div', { class: 'toolbar' }, h('button', { class: 'secondary', onclick: pickQuote }, quoteFile ? 'Anderes Angebot wählen' : 'Angebot hochladen'), quoteBox,
+        h('div', { class: 'spacer' }), parseBtn),
+      parseNote,
       h('div', { class: 'form mt' }, field('Angebots-Nr.', header.quote_number), field('Angebot vom', header.quote_date))),
     h('div', { class: 'card' }, h('h2', { class: 'mt0' }, 'Lieferant'),
       h('div', { class: 'form' }, field('Lieferant', supplier), field('z. Hd. (Ansprechpartner)', contactPerson), personsList,
@@ -546,6 +625,78 @@ function orderEditor(order: any | null, suppliers: any[], articles: any[], proje
         if (await run(() => api.call('deleteDraft', order.id), 'Entwurf gelöscht') !== undefined) go('orders');
       } }, 'Entwurf löschen'),
       h('button', { class: 'secondary', onclick: () => go('orders') }, 'Zurück')));
+}
+
+/** Bestellung per E-Mail an den Lieferanten: Empfänger, Betreff und Text prüfen, dann senden bzw. Entwurf öffnen. */
+function mailBox(o: any) {
+  if (o.status === 'draft' || o.status === 'cancelled') return null;
+  const status = o.mailed_at
+    ? h('p', { class: 'small' }, o.mail_method === 'smtp' ? '✓ Gesendet ' : 'Mail-Entwurf erstellt ',
+      `am ${new Date(o.mailed_at.replace(' ', 'T') + 'Z').toLocaleString('de-DE', { dateStyle: 'short', timeStyle: 'short' })} an ${o.mailed_to}`)
+    : h('p', { class: 'muted small' }, 'Noch nicht per E-Mail verschickt.');
+  const box = h('div', { class: 'hidden ab-form' });
+  const open = async () => {
+    const m = await run(() => api.call('orderMail', o.id));
+    if (!m) return;
+    const to = h('input', { value: m.to, placeholder: 'empfaenger@lieferant.de' });
+    const cc = h('input', { value: m.cc, placeholder: 'optional, mehrere mit ; trennen' });
+    const subject = h('input', { value: m.subject });
+    const body = h('textarea', { rows: 10 }, m.body);
+    const input = () => ({ to: to.value, cc: cc.value, subject: subject.value, body: body.value });
+    box.replaceChildren(
+      h('div', { class: 'form' }, field('An', to), field('Cc', cc), field('Betreff', subject)),
+      field('Text', body),
+      h('p', { class: 'muted small' }, `Anhang: ${m.attachmentName}`),
+      h('div', { class: 'toolbar' }, h('div', { class: 'spacer' }),
+        h('button', { class: 'secondary', onclick: () => box.classList.add('hidden') }, 'Abbrechen'),
+        m.mode === 'smtp'
+          ? h('button', { onclick: async () => { if (await run(() => api.call('sendOrderMail', o.id, input()), 'Bestellung gesendet')) go('order', o.id); } }, 'Jetzt senden')
+          : h('button', { onclick: async () => { if (await run(() => api.openOrderMailDraft(o.id, input()), 'Entwurf im Mailprogramm geöffnet')) go('order', o.id); } }, 'Im Mailprogramm öffnen')));
+    box.classList.remove('hidden');
+  };
+  return h('div', { class: 'card' },
+    h('div', { class: 'toolbar' }, h('h2', { class: 'm0' }, 'Bestellung per E-Mail'), h('div', { class: 'spacer' }),
+      h('button', { class: o.mailed_at ? 'secondary' : '', onclick: open }, o.mailed_at ? 'Erneut senden' : 'Per E-Mail senden')),
+    status, box);
+}
+
+/** Auftragsbestätigung des Lieferanten: AB-Nummer, Datum, bestätigter Termin, Datei und Terminverschiebungen. */
+function confirmationBox(o: any) {
+  if (o.status === 'draft' || o.status === 'cancelled') return null;
+  const has = Boolean(o.confirmation_number || o.confirmation_date);
+  const nr = h('input', { value: o.confirmation_number ?? '', placeholder: 'AB-Nummer des Lieferanten' });
+  const date = h('input', { type: 'date', value: o.confirmation_date ?? today() });
+  const confirmed = h('input', { type: 'date', value: o.confirmed_date ?? '' });
+  const reason = h('input', { placeholder: 'z. B. Material fehlt beim Lieferanten' });
+  const reasonField = field('Grund der Terminänderung', reason);
+  const syncReason = () => reasonField.classList.toggle('hidden', !o.confirmed_date || confirmed.value === o.confirmed_date);
+  confirmed.addEventListener('input', syncReason);
+  syncReason();
+  let file: string | null = null;
+  const fileBox = h('span', { class: 'small' }, o.confirmation_file ? quoteLink(o.confirmation_file) : h('span', { class: 'muted' }, 'keine Datei'));
+  const form = h('div', { class: has ? 'hidden ab-form' : '' },
+    h('div', { class: 'form' }, field('AB-Nummer', nr), field('AB-Datum', date), field('Bestätigter Liefertermin', confirmed), reasonField),
+    h('div', { class: 'toolbar mt' },
+      h('button', { class: 'secondary', onclick: async () => {
+        const f = await run(() => api.pickConfirmationFile());
+        if (f) { file = f; fileBox.replaceChildren(quoteLink(f)); }
+      } }, 'AB-Datei anhängen'), fileBox, h('div', { class: 'spacer' }),
+      h('button', { onclick: async () => {
+        const r = await run(() => api.call('recordConfirmation', o.id, { confirmation_number: nr.value, confirmation_date: date.value || null,
+          confirmed_date: confirmed.value || null, confirmation_file: file, reason: reason.value }), has ? 'Auftragsbestätigung aktualisiert' : 'Auftragsbestätigung erfasst');
+        if (r) go('order', o.id);
+      } }, has ? 'Speichern' : 'AB erfassen')));
+  const summary = has && h('div', { class: 'grid' },
+    h('div', {}, h('div', { class: 'muted small' }, 'AB'), [o.confirmation_number, o.confirmation_date ? 'vom ' + deDate(o.confirmation_date) : ''].filter(Boolean).join(' ') || '–'),
+    h('div', {}, h('div', { class: 'muted small' }, 'Bestätigter Liefertermin'), o.confirmed_date ? deDate(o.confirmed_date) : 'Termin folgt'),
+    h('div', {}, h('div', { class: 'muted small' }, 'Datei'), o.confirmation_file ? quoteLink(o.confirmation_file) : '–'),
+    h('div', {}, h('button', { class: 'secondary small-btn', onclick: () => form.classList.toggle('hidden') }, 'AB ändern / Termin verschieben')));
+  return h('div', { class: 'card' }, h('h2', { class: 'mt0' }, 'Auftragsbestätigung des Lieferanten'),
+    !has && h('p', { class: 'muted small' }, 'Trage die AB ein, sobald sie da ist. Der bestätigte Termin ersetzt dann deinen Wunschtermin in der Terminübersicht.'),
+    summary, form,
+    o.date_changes.length > 0 && h('div', { class: 'mt' }, h('div', { class: 'muted small' }, `Terminverschiebungen (${o.date_changes.length})`),
+      h('ul', { class: 'history small' }, o.date_changes.map((c: any) => h('li', {},
+        `${deDate(c.changed_on)}: ${c.old_date ? deDate(c.old_date) : 'offen'} → ${c.new_date ? deDate(c.new_date) : 'offen'}${c.reason ? ' · ' + c.reason : ''}`)))));
 }
 
 function orderReadonly(o: any, projects: any[]) {
@@ -610,7 +761,9 @@ function orderReadonly(o: any, projects: any[]) {
       h('div', {}, h('div', { class: 'muted small' }, 'Lieferant'), o.supplier.name, o.contact_person ? h('div', { class: 'small' }, `z. Hd. ${o.contact_person}`) : null),
       h('div', {}, h('div', { class: 'muted small' }, 'Projekt'), projectSel),
       h('div', {}, h('div', { class: 'muted small' }, 'Bestellt am'), deDate(o.order_date)),
-      h('div', {}, h('div', { class: 'muted small' }, 'Liefertermin'), o.delivery_time || deDate(o.expected_date)),
+      h('div', {}, h('div', { class: 'muted small' }, 'Liefertermin'), o.status === 'draft' ? (o.delivery_time || deDate(o.expected_date)) : deliveryCell({ ...o.delivery, delivery_time: o.delivery_time }),
+        o.status !== 'draft' && o.delivery_time && o.delivery?.due_date && h('div', { class: 'muted small' }, `Angabe: ${o.delivery_time}`),
+        o.delivery?.due_source && h('div', { class: 'muted small' }, DUE_SOURCE[o.delivery.due_source])),
       h('div', {}, h('div', { class: 'muted small' }, 'Summe'), `${eur(o.totals.net)} netto · ${eur(o.totals.gross)} brutto`),
       h('div', {}, h('div', { class: 'muted small' }, 'Angebot'),
         [o.quote_number, o.quote_date ? deDate(o.quote_date) : ''].filter(Boolean).join(' vom ') || '–', h('div', { class: 'small' }, quoteLink(o.quote_file)),
@@ -618,6 +771,8 @@ function orderReadonly(o: any, projects: any[]) {
           o.quote_file ? 'Angebot ersetzen' : 'Angebot hochladen')),
       [['Lieferanschrift', o.delivery_address], ['Versandart', o.shipping_method], ['Lieferbedingungen', o.delivery_terms], ['Zahlungsbedingungen', o.payment_terms]]
         .filter(([, v]) => v).map(([k, v]) => h('div', {}, h('div', { class: 'muted small' }, k), v))),
+    mailBox(o),
+    confirmationBox(o),
     lines,
     receiptBox,
     o.receipts.length > 0 && h('div', {}, h('h2', {}, 'Wareneingänge'),
@@ -625,6 +780,245 @@ function orderReadonly(o: any, projects: any[]) {
     o.invoices.length > 0 && h('div', {}, h('h2', {}, 'Rechnungen'),
       h('ul', {}, o.invoices.map((i: any) => h('li', {}, `${i.invoice_number} vom ${deDate(i.invoice_date)} · ${eur(i.sum_gross)} `, badge(i.status), i.error ? h('span', { class: 'error small' }, ' ' + i.error) : null)))),
     invoiceBox);
+}
+
+// ---------------------------------------------------------------------------
+// Lieferscheine an Kunden
+// ---------------------------------------------------------------------------
+
+/** Vorbelegung für einen neuen Lieferschein („Lieferschein für dieses Projekt“). */
+let pendingDelivery: { projectId: number; customerId: number } | null = null;
+
+function deliveryNotesTable(notes: any[], withProject = true) {
+  return h('table', {},
+    h('thead', {}, h('tr', {}, h('th', {}, 'Nummer'), h('th', {}, 'Datum'), h('th', {}, 'Kunde'), withProject && h('th', {}, 'Projekt'),
+      h('th', {}, 'Zu AB'), h('th', {}, 'Status'), h('th', { class: 'num' }, 'Positionen'))),
+    h('tbody', {}, notes.map((n) => h('tr', { class: 'clickable', onclick: () => go('deliverynote', n.id) },
+      h('td', { class: 'nowrap' }, n.number), h('td', {}, deDate(n.note_date)), h('td', {}, n.customer_name),
+      withProject && h('td', { class: 'muted small' }, n.project_number ?? ''), h('td', {}, n.source_order_number ?? ''),
+      h('td', {}, badge(n.status)), h('td', { class: 'num' }, n.line_count)))));
+}
+
+async function deliveryNotesView() {
+  const notes = await api.call<any[]>('listDeliveryNotes');
+  return h('div', {},
+    h('h1', {}, 'Lieferscheine'),
+    h('p', { class: 'muted small' }, 'Lieferscheine an deine Kunden – aus einer Auftragsbestätigung in SevDesk (mit Teillieferungen) oder frei. Lagerartikel werden beim Ausstellen ausgebucht. Rechnungen schreibst du weiter in SevDesk.'),
+    h('div', { class: 'toolbar' }, h('button', { onclick: () => go('deliverynote', null) }, '+ Neuer Lieferschein')),
+    notes.length ? deliveryNotesTable(notes) : h('p', { class: 'muted' }, 'Noch keine Lieferscheine.'));
+}
+
+async function deliveryNoteView(id: number | null) {
+  const [contacts, articles, projects] = await Promise.all([
+    api.call<any[]>('listContacts'), api.call<any[]>('listArticles'), api.call<any[]>('listProjects'),
+  ]);
+  const note = id ? await api.call('getDeliveryNote', id) : null;
+  if (note && note.status !== 'draft') return deliveryNoteReadonly(note);
+  const preset = note ? null : pendingDelivery;
+  pendingDelivery = null;
+  const selectedCustomer = note?.customer_contact_id ?? preset?.customerId ?? null;
+  const customers = contacts.filter((c) => c.id === selectedCustomer
+    || (!c.deleted_in_sevdesk && !(c.is_person && c.parent_sevdesk_id) && c.category_id !== '2'));
+  const customer = h('select', {}, h('option', { value: '' }, '– Kunde wählen –'),
+    customers.map((c) => h('option', { value: c.id, selected: c.id === selectedCustomer }, `${c.name}${c.customer_number ? ' · ' + c.customer_number : ''}`)));
+  const project = projectSelect(projects, note?.project_id ?? preset?.projectId ?? null);
+  const v = (k: string) => note?.[k] ?? '';
+  const date = h('input', { type: 'date', value: v('note_date') || today() });
+  const contactPerson = h('input', { value: v('contact_person'), placeholder: 'z. Hd. (optional)' });
+  const address = h('textarea', { rows: 4, placeholder: 'leer = Adresse des Kunden' }, v('delivery_address'));
+  const reference = h('input', { value: v('customer_reference'), placeholder: 'Bestellnummer des Kunden' });
+  const shipping = h('input', { value: v('shipping_method'), placeholder: 'z. B. Spedition, Abholung' });
+  const notes = h('textarea', { rows: 2, placeholder: 'Hinweis auf dem Lieferschein (optional)' }, v('notes'));
+  let source: { id: string | null; number: string | null } = { id: note?.source_sevdesk_order_id ?? null, number: note?.source_order_number ?? null };
+  const sourceLabel = h('span', { class: 'muted small' });
+  const showSource = () => { sourceLabel.textContent = source.number ? `Positionen aus ${source.number}` : ''; };
+  showSource();
+  // Kunde aus dem Projekt übernehmen
+  // Wechselt Kunde oder Projekt, passt eine übernommene AB nicht mehr – Bezug und Positions-IDs lösen.
+  const dropSource = () => {
+    if (!source.id) return;
+    source = { id: null, number: null };
+    tbody.querySelectorAll('tr').forEach((tr) => tr.setAttribute('data-pos', ''));
+    showSource();
+    toast('Bezug zur Auftragsbestätigung gelöst – Positionen bleiben als freie Positionen stehen');
+  };
+  project.addEventListener('change', () => {
+    const p = projects.find((x) => String(x.id) === project.value);
+    if (p?.customer_contact_id && !customer.value) customer.value = String(p.customer_contact_id);
+    dropSource();
+    void loadSources();
+  });
+  customer.addEventListener('change', dropSource);
+
+  // Positionen
+  const tbody = h('tbody', {});
+  const byId = new Map(articles.map((a) => [String(a.id), a]));
+  const addLine = (l: any = {}) => {
+    const art = h('select', { 'data-f': 'article' }, h('option', { value: '' }, '– freie Position –'),
+      articles.filter((a) => !a.deleted_in_sevdesk || l.article_id === a.id)
+        .map((a) => h('option', { value: a.id, selected: l.article_id === a.id }, `${a.part_number ? a.part_number + ' · ' : ''}${a.name}`)));
+    const partNo = h('input', { 'data-f': 'partno', value: l.part_number ?? '', placeholder: 'Art.-Nr.' });
+    const desc = h('input', { 'data-f': 'desc', value: l.description ?? '', placeholder: 'Bezeichnung' });
+    const longText = h('textarea', { 'data-f': 'long', rows: 2, placeholder: 'Details (optional)' }, l.long_text ?? '');
+    const qty = h('input', { 'data-f': 'qty', type: 'number', min: '0', step: 'any', value: l.quantity ?? 1 });
+    const unit = h('input', { 'data-f': 'unit', class: 'w70', value: l.unit ?? 'Stk.' });
+    art.addEventListener('change', () => { const a = byId.get(art.value); if (a) { desc.value = a.name; partNo.value = a.part_number ?? ''; } });
+    const tr = h('tr', { 'data-pos': l.source_pos_id ?? '' }, h('td', {}, art, partNo), h('td', { class: 'desc-cell' }, desc, longText),
+      h('td', {}, qty, l.open !== undefined && h('div', { class: 'muted small' }, `offen ${num(l.open)} von ${num(l.ordered)}`)), h('td', {}, unit),
+      h('td', {}, h('button', { class: 'danger small-btn', onclick: () => tr.remove() }, '✕')));
+    tbody.append(tr);
+  };
+  (note?.lines?.length ? note.lines : [{}]).forEach(addLine);
+
+  // Auftragsbestätigungen des Projekts als Quelle
+  const sourceSel = h('select', {}, h('option', { value: '' }, '– Projekt mit AB wählen –'));
+  const sourceBox = h('div', { class: 'toolbar' }, sourceSel,
+    h('button', { class: 'secondary', onclick: async () => {
+      const opt = sourceSel.selectedOptions[0];
+      if (!opt?.value) return toast('Bitte eine Auftragsbestätigung wählen', true);
+      const pos = await run(() => api.call<any[]>('deliverySourcePositions', opt.value));
+      if (!pos) return;
+      const open = pos.filter((x) => x.open > 0);
+      if (!open.length) return toast('Alle Positionen dieser AB sind bereits geliefert');
+      tbody.replaceChildren();
+      open.forEach((x) => addLine({ ...x, quantity: x.open }));
+      source = { id: opt.value, number: opt.dataset.number ?? null };
+      showSource();
+      toast(`${open.length} offene Position${open.length === 1 ? '' : 'en'} übernommen – Mengen ggf. anpassen`);
+    } }, 'Offene Positionen übernehmen'), sourceLabel);
+  const loadSources = async () => {
+    sourceSel.replaceChildren(h('option', { value: '' }, '– Auftragsbestätigung wählen –'));
+    const pid = Number(project.value);
+    if (!pid) return;
+    const p = await run(() => api.call('getProject', pid));
+    const docs = (p?.documents ?? []).filter((d: any) => d.sevdesk_type === 'Order' && (d.kind === 'AB' || d.kind === 'AN') && !d.deleted_in_sevdesk);
+    for (const d of docs) sourceSel.append(h('option', { value: d.sevdesk_id, 'data-number': d.number ?? '', selected: d.sevdesk_id === source.id },
+      `${d.kind === 'AB' ? 'AB' : 'Angebot'} ${d.number ?? ''} · ${deDate(d.doc_date)} · ${eur(d.sum_net)}`));
+    if (!docs.length) sourceSel.append(h('option', { value: '', disabled: true }, 'Im Projekt ist keine AB aus SevDesk verknüpft'));
+  };
+  void loadSources();
+
+  const input = () => ({
+    customer_contact_id: Number(customer.value),
+    project_id: Number(project.value) || null,
+    note_date: date.value || null,
+    contact_person: contactPerson.value || null,
+    delivery_address: address.value || null,
+    customer_reference: reference.value || null,
+    shipping_method: shipping.value || null,
+    notes: notes.value || null,
+    source_sevdesk_order_id: source.id,
+    source_order_number: source.number,
+    lines: [...tbody.querySelectorAll('tr')].map((tr) => ({
+      article_id: Number((tr.querySelector('[data-f=article]') as HTMLSelectElement).value) || null,
+      part_number: (tr.querySelector('[data-f=partno]') as HTMLInputElement).value || null,
+      description: (tr.querySelector('[data-f=desc]') as HTMLInputElement).value,
+      long_text: (tr.querySelector('[data-f=long]') as HTMLTextAreaElement).value || null,
+      quantity: Number((tr.querySelector('[data-f=qty]') as HTMLInputElement).value),
+      unit: (tr.querySelector('[data-f=unit]') as HTMLInputElement).value || null,
+      source_pos_id: (tr as HTMLElement).dataset.pos || null,
+    })),
+  });
+  const save = async () => {
+    if (!customer.value) { toast('Bitte einen Kunden wählen', true); return undefined; }
+    return run(() => (note ? api.call('updateDeliveryNote', note.id, input()) : api.call('createDeliveryNote', input())), 'Gespeichert') as Promise<any>;
+  };
+
+  return h('div', {},
+    h('h1', {}, note ? 'Lieferschein (Entwurf)' : 'Neuer Lieferschein'),
+    h('p', { class: 'muted small' }, 'Die fortlaufende Lieferscheinnummer wird beim Ausstellen vergeben.'),
+    h('div', { class: 'card form' }, field('Kunde', customer), field('Projekt', project), field('Lieferdatum', date),
+      field('Ihre Bestellung (Referenz)', reference), field('z. Hd.', contactPerson), field('Versandart', shipping),
+      field('Lieferanschrift', address), field('Hinweis', notes)),
+    h('div', { class: 'card' }, h('h2', { class: 'mt0' }, 'Aus Auftragsbestätigung'),
+      h('p', { class: 'muted small' }, 'Holt die Positionen der im Projekt verknüpften AB aus SevDesk – mit der noch offenen Menge, falls schon Teile geliefert wurden.'),
+      sourceBox),
+    h('table', { class: 'lines' },
+      h('thead', {}, h('tr', {}, h('th', {}, 'Artikel / Art.-Nr.'), h('th', {}, 'Bezeichnung und Details'), h('th', {}, 'Menge'), h('th', {}, 'Einheit'), h('th', {}))),
+      tbody),
+    h('div', { class: 'toolbar mt' }, h('button', { class: 'secondary', onclick: () => addLine() }, '+ Position')),
+    h('div', { class: 'toolbar' },
+      h('button', { onclick: async () => { const r = await save(); if (r) go('deliverynote', r.id); } }, 'Speichern'),
+      h('button', { class: 'secondary', onclick: async () => {
+        const r = await save();
+        if (!r) return;
+        await run(() => api.previewDeliveryNotePdf(r.id));
+        if (!note) go('deliverynote', r.id);
+      } }, 'Vorschau'),
+      h('button', { onclick: async () => {
+        const r = await save();
+        if (!r) return;
+        const issued = await run(() => api.call('issueDeliveryNote', r.id), 'Lieferschein ausgestellt');
+        if (issued) { await run(() => api.saveDeliveryNotePdf(r.id)); go('deliverynote', r.id); } else if (!note) go('deliverynote', r.id);
+      } }, 'Speichern & ausstellen (PDF)'),
+      h('div', { class: 'spacer' }),
+      note && h('button', { class: 'danger', onclick: async () => {
+        if (await run(() => api.call('deleteDeliveryDraft', note.id), 'Entwurf gelöscht') !== undefined) go('deliverynotes');
+      } }, 'Entwurf löschen'),
+      h('button', { class: 'secondary', onclick: () => go('deliverynotes') }, 'Zurück')));
+}
+
+function deliveryNoteReadonly(n: any) {
+  const info = (label: string, value: any) => value ? h('div', {}, h('div', { class: 'muted small' }, label), value) : null;
+  return h('div', {},
+    h('div', { class: 'toolbar' }, h('h1', { class: 'm0' }, `Lieferschein ${n.number}`), badge(n.status), h('div', { class: 'spacer' }),
+      h('button', { class: 'secondary', onclick: () => run(() => api.previewDeliveryNotePdf(n.id)) }, 'Vorschau'),
+      h('button', { class: 'secondary', onclick: () => run(() => api.saveDeliveryNotePdf(n.id)) }, 'PDF speichern'),
+      n.status === 'issued' && h('button', { class: 'danger', onclick: async () => {
+        if (await run(() => api.call('cancelDeliveryNote', n.id), 'Lieferschein storniert, Lager zurückgebucht')) go('deliverynote', n.id);
+      } }, 'Stornieren'),
+      h('button', { class: 'secondary', onclick: () => go('deliverynotes') }, 'Zurück')),
+    h('div', { class: 'card grid' },
+      info('Kunde', n.customer.name), info('Lieferdatum', deDate(n.note_date)),
+      info('Projekt', n.project_number && h('a', { href: '#', onclick: (e: Event) => { e.preventDefault(); go('project', n.project_id); } }, `${n.project_number} · ${n.project_name}`)),
+      info('Zu AB', n.source_order_number), info('Ihre Bestellung', n.customer_reference), info('Versandart', n.shipping_method),
+      info('Lieferanschrift', n.delivery_address && h('div', { class: 'pre' }, n.delivery_address))),
+    h('table', {},
+      h('thead', {}, h('tr', {}, h('th', {}, 'Pos.'), h('th', {}, 'Art.-Nr.'), h('th', {}, 'Bezeichnung'), h('th', { class: 'num' }, 'Menge'), h('th', {}, 'Einheit'))),
+      h('tbody', {}, n.lines.map((l: any) => h('tr', {}, h('td', {}, l.position), h('td', { class: 'muted small' }, l.part_number ?? ''),
+        h('td', {}, l.description, l.long_text ? h('div', { class: 'muted small pre' }, l.long_text) : null),
+        h('td', { class: 'num' }, num(l.quantity)), h('td', {}, l.unit ?? ''))))),
+    n.notes && h('p', { class: 'pre' }, n.notes));
+}
+
+// ---------------------------------------------------------------------------
+// Liefertermine
+// ---------------------------------------------------------------------------
+
+async function deliveriesView() {
+  const sch = await api.call('deliverySchedule');
+  const stat = (key: string, label: string) => h('div', { class: `card stat ${key === 'overdue' && sch.counts.overdue ? 'alert' : ''}` },
+    h('div', { class: 'value' }, sch.counts[key]), h('div', { class: 'label' }, label));
+  const filter = h('select', { class: 'w220' }, h('option', { value: '' }, 'Alle offenen'),
+    ['overdue', 'unconfirmed', 'due_soon', 'ok', 'no_date'].map((k) => h('option', { value: k }, DELIVERY[k])));
+  const table = (items: any[]) => items.length ? h('table', {},
+    h('thead', {}, h('tr', {}, h('th', {}, 'Termin'), h('th', {}, 'Bestellung'), h('th', {}, 'Lieferant'), h('th', {}, 'Projekt'),
+      h('th', {}, 'AB'), h('th', {}, 'Bestellt am'), h('th', { class: 'num' }, 'Offen (netto)'))),
+    h('tbody', {}, items.map((i) => h('tr', { class: 'clickable', onclick: () => go('order', i.id) },
+      h('td', {}, deliveryCell(i), i.due_source && h('div', { class: 'muted small' }, DUE_SOURCE[i.due_source] + (i.postponements ? ` · ${i.postponements}× verschoben` : ''))),
+      h('td', { class: 'nowrap' }, i.number, i.status === 'partially_received' && h('div', { class: 'muted small' }, 'teilweise geliefert')),
+      h('td', {}, i.supplier_name), h('td', { class: 'muted small' }, i.project_number ?? ''),
+      h('td', {}, i.confirmed ? (i.confirmation_number ?? '✓') : h('span', { class: 'muted small' }, 'fehlt')),
+      h('td', {}, deDate(i.order_date)), h('td', { class: 'num' }, eur(i.open_net))))))
+    : h('p', { class: 'muted' }, 'Keine offenen Bestellungen.');
+  const box = h('div', {}, table(sch.items));
+  filter.addEventListener('change', () => box.replaceChildren(table(filter.value ? sch.items.filter((i: any) => i.state === filter.value) : sch.items)));
+  const rel = sch.reliability;
+  return h('div', {},
+    h('h1', {}, 'Liefertermine'),
+    h('p', { class: 'muted small' }, 'Termin = bestätigter Termin aus der Auftragsbestätigung, sonst dein Wunschtermin bzw. die Lieferwoche (z. B. „KW 04 2027“ → Freitag dieser Woche). Ohne AB nach 3 Tagen erscheint „AB fehlt“.'),
+    h('div', { class: 'grid' }, stat('overdue', 'überfällig'), stat('unconfirmed', 'AB fehlt'), stat('due_soon', 'in den nächsten 7 Tagen fällig'), stat('ok', 'im Plan')),
+    h('div', { class: 'toolbar' }, h('div', { class: 'spacer' }), filter),
+    box,
+    h('h2', {}, 'Termintreue der Lieferanten'),
+    h('p', { class: 'muted small' }, 'Verglichen wird der letzte Wareneingang mit dem zuerst zugesagten Termin. Spätere Verschiebungen zählen also als Verspätung.'),
+    rel.length ? h('table', {},
+      h('thead', {}, h('tr', {}, h('th', {}, 'Lieferant'), h('th', { class: 'num' }, 'Lieferungen'), h('th', { class: 'num' }, 'pünktlich'),
+        h('th', { class: 'num' }, 'Ø Verspätung'), h('th', { class: 'num' }, 'Verschiebungen'))),
+      h('tbody', {}, rel.map((r: any) => h('tr', {}, h('td', {}, r.supplier_name), h('td', { class: 'num' }, r.deliveries),
+        h('td', { class: `num ${r.on_time_pct !== null && r.on_time_pct < 80 ? 'neg' : ''}` }, r.on_time_pct === null ? '–' : `${r.on_time} (${pct(r.on_time_pct)})`),
+        h('td', { class: 'num' }, r.avg_delay_days === null ? '–' : `${num(r.avg_delay_days)} Tage`), h('td', { class: 'num' }, r.postponements)))))
+      : h('p', { class: 'muted small' }, 'Noch keine abgeschlossenen Lieferungen mit Termin.'));
 }
 
 // ---------------------------------------------------------------------------
@@ -859,8 +1253,8 @@ async function syncView() {
 // ---------------------------------------------------------------------------
 
 async function settingsView() {
-  const [s, lic, nextNo, logoUrl] = await Promise.all([
-    api.call('getSettings'), api.call('licenseStatus'), api.call('nextOrderNumber'), api.call<string>('orderLogoPreview'),
+  const [s, lic, nextNo, logoUrl, nextDn] = await Promise.all([
+    api.call('getSettings'), api.call('licenseStatus'), api.call('nextOrderNumber'), api.call<string>('orderLogoPreview'), api.call('nextDeliveryNumber'),
   ]);
   const token = h('input', { type: 'password', placeholder: s.hasToken ? '•••••••• (hinterlegt)' : 'API-Token aus SevDesk' });
   const inp = (name: string, extra: Record<string, any> = {}) => h('input', { name, value: s[name] ?? '', ...extra });
@@ -914,6 +1308,16 @@ async function settingsView() {
           if (r) { preview.textContent = `Nächste Bestellung: ${r.number}`; nextInput.min = String(r.next); }
         } }, 'Übernehmen')), preview));
     })(),
+    field('Präfix Lieferscheinnummer', inp('delivery_prefix', { placeholder: 'LS' })),
+    (() => {
+      const nextInput = h('input', { type: 'number', min: String(nextDn.next), step: '1', value: nextDn.next });
+      const preview = h('div', { class: 'muted small' }, `Nächster Lieferschein: ${nextDn.number}`);
+      return field(`Nächste Lieferscheinnummer ${nextDn.year}`, h('div', {},
+        h('div', { class: 'toolbar' }, nextInput, h('button', { class: 'secondary', onclick: async () => {
+          const r = await run(() => api.call('setNextDeliveryNumber', Number(nextInput.value)), 'Zähler gesetzt');
+          if (r) { preview.textContent = `Nächster Lieferschein: ${r.number}`; nextInput.min = String(r.next); }
+        } }, 'Übernehmen')), preview));
+    })(),
     field('Buchungskonto für Wareneinkauf (ID in SevDesk)', inp('voucher_account_id', { placeholder: accountHint })),
     field('Steuerregel für Belege (Buchhaltung 2.0)', inp('voucher_tax_rule_id', { placeholder: '9 = Vorsteuerabziehbare Aufwendungen' })),
     field('Abgleich alle … Minuten', inp('sync_interval_minutes', { type: 'number', min: '5', placeholder: '15' })),
@@ -941,6 +1345,32 @@ async function settingsView() {
     field('Standard-Lieferbedingungen', inp('order_default_delivery_terms', { placeholder: 'z. B. DAP - Incoterms 2020' })),
     field('Standard-Zahlungsbedingungen', inp('order_default_payment_terms', { placeholder: 'z. B. 30 Tage netto' })));
   const licKey = h('textarea', { placeholder: 'Lizenzschlüssel einfügen' });
+  const md = s.orderMailDefaults ?? {};
+  const smtpPass = h('input', { type: 'password', placeholder: s.hasSmtpPassword ? '•••••••• (hinterlegt)' : 'Passwort des Postfachs' });
+  const smtpBox = h('div', { class: 'form' },
+    field('SMTP-Server', inp('smtp_host', { placeholder: 'z. B. smtp.office365.com' })),
+    field('Port', inp('smtp_port', { type: 'number', placeholder: '587' })),
+    field('Verschlüsselung', h('select', { name: 'smtp_security' },
+      h('option', { value: 'starttls', selected: s.smtp_security !== 'ssl' }, 'STARTTLS (Port 587)'),
+      h('option', { value: 'ssl', selected: s.smtp_security === 'ssl' }, 'SSL/TLS (Port 465)'))),
+    field('Benutzername', inp('smtp_user', { placeholder: 'leer = Absenderadresse' })),
+    field('Passwort', smtpPass));
+  const modeSel = h('select', { name: 'mail_mode' },
+    h('option', { value: 'draft', selected: s.mail_mode !== 'smtp' }, 'Entwurf im eigenen Mailprogramm öffnen (Outlook o. ä.)'),
+    h('option', { value: 'smtp', selected: s.mail_mode === 'smtp' }, 'Direkt aus der App senden (SMTP)'));
+  const smtpCard = h('div', { class: s.mail_mode === 'smtp' ? '' : 'hidden' }, smtpBox,
+    h('p', { class: 'muted small' }, 'Bei Microsoft 365 muss „SMTP AUTH“ für das Postfach freigeschaltet sein; sonst den Entwurfsmodus nutzen.'));
+  modeSel.addEventListener('change', () => smtpCard.classList.toggle('hidden', modeSel.value !== 'smtp'));
+  const mailForm = h('div', {},
+    h('div', { class: 'form' },
+      field('Versand', modeSel),
+      field('Absender', inp('mail_from', { placeholder: s.company_email || 'bestellung@firma.de' })),
+      field('Kopie an mich (Bcc)', h('select', { name: 'mail_bcc_self' },
+        h('option', { value: '0', selected: s.mail_bcc_self !== '1' }, 'nein'), h('option', { value: '1', selected: s.mail_bcc_self === '1' }, 'ja'))),
+      field('Betreff', inp('order_mail_subject', { placeholder: md.subject })),
+      wide(field('Text', h('textarea', { name: 'order_mail_body', rows: 9, placeholder: md.body }, s.order_mail_body ?? '')))),
+    h('p', { class: 'muted small' }, 'Platzhalter: {bestellnummer}, {anrede}, {ansprechpartner}, {angebot}, {angebot_satz}, {lieferant}, {liefertermin}, {besteller}, {firma}. Die Bestellung hängt immer als PDF an.'),
+    smtpCard);
 
   return h('div', {},
     h('h1', {}, 'Einstellungen'),
@@ -977,9 +1407,26 @@ async function settingsView() {
           if (await run(async () => (await api.call('saveSettings', readForm(tpl)), true))) await run(() => api.previewOrderPdf(null));
         } }, 'Speichern & Vorschau')),
       h('div', { class: 'mt' }, tpl)),
-    h('div', { class: 'toolbar' }, h('button', { onclick: () => {
+    h('div', { class: 'card' }, h('h2', { class: 'mt0' }, 'Bestellung per E-Mail'),
+      h('p', { class: 'muted small' }, 'Im Entwurfsmodus erstellt die App eine fertige Mail mit PDF-Anhang und öffnet sie in deinem Mailprogramm – du prüfst und sendest dort. Im SMTP-Modus sendet die App direkt.'),
+      mailForm,
+      h('div', { class: 'toolbar mt' }, h('div', { class: 'spacer' }),
+        h('button', { class: 'secondary', onclick: async () => {
+          const ok = await run(async () => {
+            await api.call('saveSettings', readForm(mailForm));
+            if (smtpPass.value) await api.call('setSmtpPassword', smtpPass.value);
+            return api.call('sendTestMail');
+          }, 'Testmail gesendet – bitte Posteingang prüfen');
+          if (ok) smtpPass.value = '';
+        } }, 'Speichern & Testmail senden'))),
+    h('div', { class: 'toolbar' }, h('button', { onclick: async () => {
       const companyValues = Object.fromEntries(Object.entries(readForm(company)).filter(([k]) => !locked.has(k)));
-      return run(() => api.call('saveSettings', { ...companyValues, ...readForm(tech), ...readForm(tpl) }), 'Einstellungen gespeichert');
+      const ok = await run(async () => {
+        await api.call('saveSettings', { ...companyValues, ...readForm(tech), ...readForm(tpl), ...readForm(mailForm) });
+        if (smtpPass.value) await api.call('setSmtpPassword', smtpPass.value);
+        return true;
+      }, 'Einstellungen gespeichert');
+      if (ok) smtpPass.value = '';
     } }, 'Einstellungen speichern')),
     h('div', { class: 'card' }, h('h2', { class: 'mt0' }, 'Lizenz'),
       h('p', {}, lic.message),

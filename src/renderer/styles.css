@@ -69,3 +69,19 @@ input:disabled, select:disabled { background: var(--bg); color: var(--muted); cu
 .badge.open { background: #e8f1fd; color: #1a5fb4; }
 .badge.done { background: #eee; color: #555; }
 .nowrap { white-space: nowrap; }
+
+/* Liefertermine */
+.badge.overdue { background: #fde8e8; color: #b42318; border-color: #f5c2c0; }
+.badge.unconfirmed { background: #fff4e5; color: #b54708; border-color: #fbd9a5; }
+.badge.due_soon { background: #fffbe6; color: #8a6d00; border-color: #f2e19b; }
+.badge.ok { background: #e9f7ef; color: #1e7b45; border-color: #b9e3c9; }
+.badge.no_date, .badge.closed { color: var(--muted); }
+.stat.clickable { cursor: pointer; }
+.stat.alert .value { color: #b42318; }
+.history { margin: 6px 0 0; padding-left: 18px; }
+.ab-form { margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--line); }
+.notice { margin-top: 10px; padding: 10px 12px; border-radius: 8px; border: 1px solid var(--line); }
+.notice.ok { background: #e9f7ef; border-color: #b9e3c9; }
+.notice.warn { background: #fff8e6; border-color: #f2d99b; }
+.badge.issued { color: var(--ok); }
+.form .wide { grid-column: 1 / -1; }

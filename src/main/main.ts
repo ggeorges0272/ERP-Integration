@@ -5,11 +5,11 @@ import { basename, join, resolve, sep } from 'node:path';
 import { getSetting, openDatabase, setSetting, DB } from '../core/db';
 import { ErpService, IPC_METHODS, TokenStore } from '../core/service';
 
-/** Speichert den API-Token mit der Verschlüsselung des Betriebssystems (Keychain/DPAPI/libsecret). */
-function createTokenStore(db: DB): TokenStore {
+/** Speichert Geheimnisse (API-Token, SMTP-Passwort) mit der Verschlüsselung des Betriebssystems (Keychain/DPAPI/libsecret). */
+function createTokenStore(db: DB, key = 'sevdesk_token'): TokenStore {
   return {
     get() {
-      const enc = getSetting(db, 'sevdesk_token_enc');
+      const enc = getSetting(db, `${key}_enc`);
       if (enc) {
         try {
           return safeStorage.decryptString(Buffer.from(enc, 'base64'));
@@ -17,14 +17,14 @@ function createTokenStore(db: DB): TokenStore {
           return undefined;
         }
       }
-      return getSetting(db, 'sevdesk_token_plain') || undefined;
+      return getSetting(db, `${key}_plain`) || undefined;
     },
     set(token: string) {
       if (safeStorage.isEncryptionAvailable()) {
-        setSetting(db, 'sevdesk_token_enc', safeStorage.encryptString(token).toString('base64'));
-        setSetting(db, 'sevdesk_token_plain', '');
+        setSetting(db, `${key}_enc`, safeStorage.encryptString(token).toString('base64'));
+        setSetting(db, `${key}_plain`, '');
       } else {
-        setSetting(db, 'sevdesk_token_plain', token);
+        setSetting(db, `${key}_plain`, token);
       }
     },
   };
@@ -80,7 +80,7 @@ app.whenReady().then(() => {
   const dataDir = app.getPath('userData');
   mkdirSync(join(dataDir, 'belege'), { recursive: true });
   const db = openDatabase(join(dataDir, 'erp.sqlite'));
-  service = new ErpService(db, createTokenStore(db));
+  service = new ErpService(db, createTokenStore(db), undefined, { smtpPassword: createTokenStore(db, 'smtp_password') });
 
   ipcMain.handle('erp:call', async (_e, method: string, args: unknown[]) => {
     if (!(IPC_METHODS as readonly string[]).includes(method)) throw new Error(`Unbekannte Funktion ${method}`);
@@ -132,6 +132,27 @@ app.whenReady().then(() => {
 
   ipcMain.handle('erp:pickQuoteFile', (e) => pickAndCopy(e, 'Angebot des Lieferanten wählen', 'angebote', QUOTE_EXT));
 
+  // Angebot auslesen: nur PDFs aus dem Datenordner (dorthin kopiert beim Hochladen).
+  ipcMain.handle('erp:parseQuote', async (_e, file: string) => {
+    const full = resolve(String(file ?? ''));
+    if (!full.startsWith(resolve(dataDir) + sep)) throw new Error('Datei liegt nicht im Datenordner');
+    return service.parseQuote(full);
+  });
+
+  // Bestell-Mail als Entwurf: .eml im Datenordner ablegen und im Standard-Mailprogramm öffnen.
+  ipcMain.handle('erp:openOrderMailDraft', async (_e, orderId: number, input: { to: string; cc: string; subject: string; body: string }) => {
+    const { eml, fileName } = await service.orderMailEml(orderId, input);
+    mkdirSync(join(dataDir, 'mails'), { recursive: true });
+    const file = join(dataDir, 'mails', `${Date.now()}_${fileName}`);
+    writeFileSync(file, eml);
+    const err = await shell.openPath(file);
+    if (err) throw new Error(`Mailprogramm konnte nicht geöffnet werden: ${err}. Die Datei liegt unter ${file}`);
+    return file;
+  });
+
+  ipcMain.handle('erp:pickConfirmationFile', (e) =>
+    pickAndCopy(e, 'Auftragsbestätigung des Lieferanten wählen', 'auftragsbestaetigungen', QUOTE_EXT));
+
   ipcMain.handle('erp:attachQuote', async (e, orderId: number) => {
     const file = await pickAndCopy(e, 'Angebot des Lieferanten wählen', 'angebote', QUOTE_EXT);
     return file ? service.attachQuote(orderId, file) : null;
@@ -152,9 +173,8 @@ app.whenReady().then(() => {
     if (file) service.setOrderLogo(file);
     return file;
   });
-  // Vorschau im eigenen Fenster (eingebauter PDF-Betrachter); orderId null = Bestellvorlage mit Beispiel.
-  ipcMain.handle('erp:previewOrderPdf', async (e, orderId: number | null) => {
-    const pdf = orderId ? await service.orderPdf(orderId) : await service.templatePreviewPdf();
+  /** Zeigt ein PDF im eigenen Fenster (eingebauter PDF-Betrachter); die Temp-Datei wird beim Schließen entfernt. */
+  const showPdf = async (e: Electron.IpcMainInvokeEvent, pdf: Buffer, title: string) => {
     const file = join(app.getPath('temp'), `ERP-Vorschau-${Date.now()}.pdf`);
     writeFileSync(file, pdf);
     const parent = BrowserWindow.fromWebContents(e.sender) ?? undefined;
@@ -162,7 +182,7 @@ app.whenReady().then(() => {
       width: 900,
       height: 1100,
       parent,
-      title: orderId ? `Vorschau Bestellung ${service.getOrder(orderId).number}` : 'Vorschau Bestellvorlage',
+      title,
       webPreferences: { plugins: true, sandbox: true, contextIsolation: true, nodeIntegration: false },
     });
     preview.setMenuBarVisibility(false);
@@ -176,6 +196,28 @@ app.whenReady().then(() => {
     });
     await preview.loadURL(pathToFileURL(file).href);
     return true;
+  };
+  // orderId null = Bestellvorlage mit Beispiel.
+  ipcMain.handle('erp:previewOrderPdf', async (e, orderId: number | null) =>
+    showPdf(
+      e,
+      orderId ? await service.orderPdf(orderId) : await service.templatePreviewPdf(),
+      orderId ? `Vorschau Bestellung ${service.getOrder(orderId).number}` : 'Vorschau Bestellvorlage',
+    ));
+  ipcMain.handle('erp:previewDeliveryNotePdf', async (e, id: number) =>
+    showPdf(e, await service.deliveryNotePdf(id), `Vorschau Lieferschein ${service.getDeliveryNote(id).number}`));
+  ipcMain.handle('erp:saveDeliveryNotePdf', async (e, id: number) => {
+    const note = service.getDeliveryNote(id);
+    const win = BrowserWindow.fromWebContents(e.sender) ?? undefined;
+    const res = await dialog.showSaveDialog(win!, {
+      title: 'Lieferschein als PDF speichern',
+      defaultPath: `Lieferschein_${note.number}.pdf`,
+      filters: [{ name: 'PDF', extensions: ['pdf'] }],
+    });
+    if (res.canceled || !res.filePath) return null;
+    writeFileSync(res.filePath, await service.deliveryNotePdf(id));
+    void shell.openPath(res.filePath);
+    return res.filePath;
   });
 
   ipcMain.handle('erp:clearOrderLogo', () => (service.setOrderLogo(null), true));
