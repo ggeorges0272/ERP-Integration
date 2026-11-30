@@ -625,7 +625,12 @@ async function settingsView() {
         h('button', { onclick: async () => {
           if (token.value) await run(() => api.call('setToken', token.value));
           const r = await run(() => api.call('testConnection'));
-          if (r) { toast(`Verbindung ok (Buchhaltung ${r.bookkeepingVersion})`); await run(() => api.call('syncNow')); refreshFooter(); }
+          if (r) {
+            toast(`Verbindung ok (Buchhaltung ${r.bookkeepingVersion})`);
+            await run(() => api.call('syncNow'));
+            refreshFooter();
+            go('settings'); // Firmendaten aus SevDesk neu anzeigen
+          }
         } }, 'Speichern & Verbindung testen'))),
     h('div', { class: 'card' }, h('h2', { class: 'mt0' }, 'Firmendaten'),
       h('p', { class: 'muted small' }, fromSev
@@ -633,7 +638,7 @@ async function settingsView() {
         : 'Werden beim ersten Sync aus SevDesk übernommen. Bis dahin kannst du sie hier eintragen.'),
       company, allFromSev),
     h('div', { class: 'card' }, h('h2', { class: 'mt0' }, 'Buchhaltung & Abgleich'), tech),
-    h('div', { class: 'toolbar' }, h('button', { onclick: () => run(() => api.call('saveSettings', { ...readForm(company), ...readForm(tech) }), 'Einstellungen gespeichert') }, 'Einstellungen speichern')),
+    h('div', { class: 'toolbar' }, h('button', { onclick: () => run(() => api.call('saveSettings', { ...(fromSev ? {} : readForm(company)), ...readForm(tech) }), 'Einstellungen gespeichert') }, 'Einstellungen speichern')),
     h('div', { class: 'card' }, h('h2', { class: 'mt0' }, 'Lizenz'),
       h('p', {}, lic.message),
       field('Lizenzschlüssel', licKey),

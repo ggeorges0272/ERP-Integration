@@ -542,9 +542,33 @@ describe('Firmendaten aus SevDesk', () => {
     expect(raw).toMatchObject({ name: 'RoboTeGG', addressCountry: '1', smallSettlement: '0' });
     expect(raw.templateMainColor).toBeUndefined();
 
+    // In SevDesk geleerte Felder werden auch lokal geleert; fehlende Felder bleiben
+    fake.sevClient = { ...fake.sevClient, bankIban: null, vatNumber: '' };
+    delete fake.sevClient.taxNumber;
+    await pullFromSevdesk(db, client);
+    expect(getSetting(db, 'company_iban')).toBe('');
+    expect(getSetting(db, 'company_vat_id')).toBe('');
+    expect(getSetting(db, 'company_tax_number')).toBe('1/2/3');
+
     // Abruf scheitert: gespeicherte Werte bleiben
     fake.sevClient = null;
     await pullFromSevdesk(db, client);
     expect(getSetting(db, 'company_name')).toBe('RoboTeGG');
+  });
+});
+
+describe('Einstellungen', () => {
+  it('überschreibt aus SevDesk übernommene Firmendaten nicht von der Einstellungsseite', async () => {
+    const { ErpService } = await import('../src/core/service');
+    const { getSetting } = await import('../src/core/db');
+    const service = new ErpService(db, { get: () => undefined, set: () => {} });
+    service.saveSettings({ company_name: 'Lokal', order_prefix: 'X' });
+    expect(getSetting(db, 'company_name')).toBe('Lokal');
+
+    fake.sevClient = { name: 'RoboTeGG' };
+    await pullFromSevdesk(db, client);
+    service.saveSettings({ company_name: 'Alt', order_prefix: 'B' });
+    expect(getSetting(db, 'company_name')).toBe('RoboTeGG');
+    expect(getSetting(db, 'order_prefix')).toBe('B');
   });
 });

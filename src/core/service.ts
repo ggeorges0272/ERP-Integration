@@ -95,8 +95,11 @@ export class ErpService {
   }
 
   saveSettings(values: Partial<Record<EditableSetting, string>>): void {
+    // Firmendaten aus SevDesk sind führend und werden nicht von der Einstellungsseite überschrieben.
+    const companyLocked = Boolean(getSetting(this.db, 'company_from_sevdesk'));
     for (const [k, v] of Object.entries(values)) {
       if (!(EDITABLE_SETTINGS as readonly string[]).includes(k)) throw new Error(`Unbekannte Einstellung ${k}`);
+      if (companyLocked && k.startsWith('company_')) continue;
       setSetting(this.db, k, String(v ?? '').trim());
     }
   }

@@ -833,16 +833,21 @@ function scalar(v: unknown): string | undefined {
  * einfachen Felder des SevClient-Objekts gespeichert, damit die Einstellungsseite sie vollständig zeigen kann.
  */
 export function applyCompanySettings(db: DB, c: Record<string, unknown>): void {
+  // Liefert SevDesk ein Feld, gilt sein Wert – auch leer (dann wird der lokale Wert gelöscht).
+  // Kennt die Antwort keines der möglichen Felder, bleibt der lokale Wert unverändert.
   for (const [key, candidates] of Object.entries(COMPANY_FIELDS)) {
-    const value = candidates.map((k) => scalar(c[k])).find(Boolean);
-    if (value) setSetting(db, key, value);
+    const present = candidates.filter((k) => k in c);
+    if (!present.length) continue;
+    setSetting(db, key, present.map((k) => scalar(c[k])).find(Boolean) ?? '');
   }
-  const zipCity = [scalar(c.addressZip), scalar(c.addressCity)].filter(Boolean).join(' ');
-  if (zipCity) setSetting(db, 'company_zip_city', zipCity);
-  const countryId = c.addressCountry && typeof c.addressCountry === 'object' ? scalar((c.addressCountry as { id?: unknown }).id) : undefined;
-  if (countryId) {
-    const name = countries(db).find((x) => x.id === countryId)?.name;
-    if (name) setSetting(db, 'company_country', name);
+  if ('addressZip' in c || 'addressCity' in c) {
+    setSetting(db, 'company_zip_city', [scalar(c.addressZip), scalar(c.addressCity)].filter(Boolean).join(' '));
+  }
+  if ('addressCountry' in c) {
+    const countryId =
+      c.addressCountry && typeof c.addressCountry === 'object' ? scalar((c.addressCountry as { id?: unknown }).id) : undefined;
+    const name = countryId ? countries(db).find((x) => x.id === countryId)?.name : '';
+    if (name !== undefined) setSetting(db, 'company_country', name); // unbekannte ID: alten Namen behalten
   }
   const raw: Record<string, string> = {};
   for (const [k, v] of Object.entries(c)) {
