@@ -137,12 +137,15 @@ export async function pullFromSevdesk(db: DB, client: SevdeskClient): Promise<Pu
     }[]);
   const suppliersBefore = linkedBefore('suppliers');
   const articlesBefore = linkedBefore('articles');
-  const [allContacts, parts, categories, details] = await Promise.all([
+  // Kategorien und Länder dienen der Anzeige und den Auswahllisten; ein Fehler hier soll den Abgleich nicht verhindern.
+  const [categories, countryList] = await Promise.all([
+    client.listContactCategories().catch(() => [] as SevdeskCategory[]),
+    client.listCountries().catch(() => null),
+  ]);
+  const [allContacts, parts, details] = await Promise.all([
     client.listContacts(),
     client.listParts(),
-    // Nur für die Anzeige; ein Fehler hier soll den Abgleich nicht verhindern.
-    client.listContactCategories().catch(() => [] as SevdeskCategory[]),
-    loadContactDetails(client),
+    loadContactDetails(client, countryList),
   ]);
   const contacts = allContacts.filter((c) => String(c.category?.id) === String(SUPPLIER_CATEGORY_ID));
   const result: PullResult = {
@@ -238,6 +241,12 @@ export async function pullFromSevdesk(db: DB, client: SevdeskClient): Promise<Pu
     result.articles.removed = markRemoved('articles', articlesBefore, new Set(parts.map((p) => String(p.id))));
 
     result.contacts = mirrorContacts(db, allContacts, categories, details);
+    if (categories.length) {
+      setSetting(db, 'contact_categories', JSON.stringify(categories.map((c) => ({ id: String(c.id), name: c.name }))));
+    }
+    if (countryList?.length) {
+      setSetting(db, 'countries', JSON.stringify(countryList.map((c) => ({ id: String(c.id), name: c.name }))));
+    }
 
     setSetting(db, 'last_pull_at', new Date().toISOString());
     logEvent(db, 'sync.pull', 'Abgleich mit SevDesk', result);
@@ -501,7 +510,10 @@ const EMPTY_DETAILS: ContactDetails = {
  * Adressen und Kommunikationswege liegen in SevDesk in eigenen Tabellen. Liefert null, wenn sie nicht
  * abgerufen werden konnten – dann bleiben die gespeicherten Werte unverändert.
  */
-async function loadContactDetails(client: SevdeskClient): Promise<Map<string, ContactDetails> | null> {
+async function loadContactDetails(
+  client: SevdeskClient,
+  countryList: { id: string; name: string }[] | null,
+): Promise<Map<string, ContactDetails> | null> {
   let addresses: SevdeskContactAddress[];
   let ways: SevdeskCommunicationWay[];
   try {
@@ -509,7 +521,6 @@ async function loadContactDetails(client: SevdeskClient): Promise<Map<string, Co
   } catch {
     return null;
   }
-  const countryList = await client.listCountries().catch(() => null);
   const countries = new Map<string, string>((countryList ?? []).map((c) => [String(c.id), c.name]));
   const out = new Map<string, ContactDetails>();
   const get = (id: string) => {
@@ -539,4 +550,142 @@ async function loadContactDetails(client: SevdeskClient): Promise<Map<string, Co
     if (!d[key]) d[key] = w.value.trim();
   }
   return out;
+}
+
+export interface NewContactInput {
+  /** Organisation: name; Person: surename + familyname. */
+  name?: string;
+  surename?: string;
+  familyname?: string;
+  categoryId: string;
+  street?: string;
+  zip?: string;
+  city?: string;
+  countryId?: string;
+  email?: string;
+  phone?: string;
+  mobile?: string;
+  website?: string;
+  vatNumber?: string;
+}
+
+export interface NewContactResult {
+  sevdeskId: string;
+  /** Teile, die SevDesk nicht angenommen hat (Kontakt selbst ist angelegt). */
+  warnings: string[];
+}
+
+/** Kategorien aus dem letzten Abgleich (Standardkategorien, falls noch keiner lief). */
+export function contactCategories(db: DB): { id: string; name: string }[] {
+  const stored = getSetting(db, 'contact_categories');
+  if (stored) {
+    try {
+      return JSON.parse(stored);
+    } catch {
+      /* ignorieren */
+    }
+  }
+  return Object.entries(DEFAULT_CATEGORY_NAMES).map(([id, name]) => ({ id, name }));
+}
+
+export function countries(db: DB): { id: string; name: string }[] {
+  const stored = getSetting(db, 'countries');
+  if (stored) {
+    try {
+      return JSON.parse(stored);
+    } catch {
+      /* ignorieren */
+    }
+  }
+  return [{ id: '1', name: 'Deutschland' }];
+}
+
+/**
+ * Legt einen Kontakt direkt in SevDesk an (SevDesk ist für Kontakte führend) und übernimmt ihn sofort lokal.
+ * Braucht eine Verbindung; ohne Verbindung schlägt die Anlage mit einer Fehlermeldung fehl.
+ */
+export async function createContactInSevdesk(db: DB, client: SevdeskClient, input: NewContactInput): Promise<NewContactResult> {
+  const t = (v?: string) => v?.trim() || undefined;
+  const name = t(input.name);
+  const surename = t(input.surename);
+  const familyname = t(input.familyname);
+  if (!name && !familyname) throw new Error('Bitte einen Firmennamen oder einen Nachnamen angeben');
+  const categoryId = t(input.categoryId);
+  if (!categoryId) throw new Error('Bitte eine Kategorie wählen');
+
+  const created = await client.createContact({
+    name,
+    surename,
+    familyname,
+    categoryId,
+    vatNumber: t(input.vatNumber),
+    ref: `ERP-REF-${randomUUID()}`,
+  });
+  const sevdeskId = String(created.id);
+  const warnings: string[] = [];
+
+  const address = { street: t(input.street), zip: t(input.zip), city: t(input.city) };
+  const countryId = t(input.countryId) ?? '1';
+  let addressSaved = false;
+  if (address.street || address.zip || address.city) {
+    try {
+      await client.createContactAddress(sevdeskId, { ...address, countryId });
+      addressSaved = true;
+    } catch (e) {
+      warnings.push(`Adresse: ${(e as Error).message}`);
+    }
+  }
+  const ways: [string, string | undefined][] = [
+    ['EMAIL', t(input.email)],
+    ['PHONE', t(input.phone)],
+    ['MOBILE', t(input.mobile)],
+    ['WEB', t(input.website)],
+  ];
+  const savedWays: Record<string, string | null> = { EMAIL: null, PHONE: null, MOBILE: null, WEB: null };
+  for (const [type, value] of ways) {
+    if (!value) continue;
+    try {
+      await client.createCommunicationWay(sevdeskId, type, value);
+      savedWays[type] = value;
+    } catch (e) {
+      warnings.push(`${type}: ${(e as Error).message}`);
+    }
+  }
+
+  const categoryName = contactCategories(db).find((c) => c.id === categoryId)?.name ?? `Kategorie ${categoryId}`;
+  const countryName = addressSaved ? countries(db).find((c) => c.id === countryId)?.name ?? null : null;
+  const displayName = name ?? [surename, familyname].filter(Boolean).join(' ');
+  db.transaction(() => {
+    db.prepare(
+      `INSERT INTO contacts (sevdesk_id, name, category_id, category_name, is_person, street, zip, city, country,
+         email, phone, mobile, website, vat_number)
+       VALUES (@sevdesk_id, @name, @category_id, @category_name, @is_person, @street, @zip, @city, @country,
+         @email, @phone, @mobile, @website, @vat_number)
+       ON CONFLICT(sevdesk_id) DO NOTHING`,
+    ).run({
+      sevdesk_id: sevdeskId,
+      name: displayName,
+      category_id: categoryId,
+      category_name: categoryName,
+      is_person: name ? 0 : 1,
+      street: addressSaved ? address.street ?? null : null,
+      zip: addressSaved ? address.zip ?? null : null,
+      city: addressSaved ? address.city ?? null : null,
+      country: countryName,
+      email: savedWays.EMAIL,
+      phone: savedWays.PHONE,
+      mobile: savedWays.MOBILE,
+      website: savedWays.WEB,
+      vat_number: t(input.vatNumber) ?? null,
+    });
+    if (categoryId === String(SUPPLIER_CATEGORY_ID)) {
+      db.prepare(
+        `INSERT INTO suppliers (sevdesk_id, name, email, street, zip, city, country)
+         SELECT ?, ?, ?, ?, ?, ?, ? WHERE NOT EXISTS (SELECT 1 FROM suppliers WHERE sevdesk_id = ?)`,
+      ).run(sevdeskId, displayName, savedWays.EMAIL, addressSaved ? address.street ?? null : null,
+        addressSaved ? address.zip ?? null : null, addressSaved ? address.city ?? null : null, countryName, sevdeskId);
+    }
+    logEvent(db, 'contact.created', `Kontakt „${displayName}“ in SevDesk angelegt`, { sevdeskId, categoryId, warnings });
+  })();
+  return { sevdeskId, warnings };
 }

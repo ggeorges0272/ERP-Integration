@@ -68,6 +68,13 @@ export class FakeSevdesk {
       if (this.failDetails) return json({ error: { message: 'kaputt' } }, 500);
       return page(path === '/ContactAddress' ? this.addresses : this.communicationWays);
     }
+    if (method === 'POST' && (path === '/ContactAddress' || path === '/CommunicationWay')) {
+      if (this.failDetails) return json({ error: { message: 'abgelehnt' } }, 400);
+      const b = body as any;
+      const row = { ...b, id: String(this.nextId++), contact: { id: String(b.contact.id) }, country: b.country && { id: String(b.country.id) } };
+      (path === '/ContactAddress' ? this.addresses : this.communicationWays).push(row);
+      return json({ objects: row }, 201);
+    }
     if (method === 'GET' && path === '/StaticCountry') {
       if (this.failCountries) return json({ error: { message: 'kaputt' } }, 500);
       return page([{ id: '1', name: 'Deutschland' }, { id: '2', name: 'Österreich' }]);
@@ -82,7 +89,10 @@ export class FakeSevdesk {
     }
     if (method === 'POST' && path === '/Contact') {
       const b = body as any;
-      const c = { id: String(this.nextId++), name: b.name, description: b.description, category: { id: String(b.category.id) } };
+      const c = {
+        id: String(this.nextId++), name: b.name, surename: b.surename, familyname: b.familyname, vatNumber: b.vatNumber,
+        description: b.description, category: { id: String(b.category.id) },
+      };
       this.contacts.push(c);
       if (this.loseCreateResponse.delete('/Contact')) throw new TypeError('fetch failed');
       return json({ objects: c }, 201);

@@ -2,7 +2,15 @@ import { DB, getSetting, setSetting } from './db';
 import * as md from './masterdata';
 import * as po from './purchasing';
 import { outboxSummary, retryFailed } from './outbox';
-import { pullFromSevdesk, pushToSevdesk, resolveUnclearInvoice } from './sync';
+import {
+  contactCategories,
+  countries,
+  createContactInSevdesk,
+  NewContactInput,
+  pullFromSevdesk,
+  pushToSevdesk,
+  resolveUnclearInvoice,
+} from './sync';
 import { SevdeskClient, DEFAULT_BASE_URL, FetchLike } from './sevdesk/client';
 import { renderOrderPdf, CompanyInfo } from './pdf';
 import { activateLicense, licenseStatus } from './license';
@@ -95,6 +103,9 @@ export class ErpService {
   updateSupplier = (id: number, input: Partial<md.SupplierInput>) => md.updateSupplier(this.db, id, input);
   listArticles = () => md.listArticles(this.db);
   listContacts = () => md.listContacts(this.db);
+  contactCategories = () => contactCategories(this.db);
+  countries = () => countries(this.db);
+  createContact = (input: NewContactInput) => (this.requireWrite(), createContactInSevdesk(this.db, this.client(), input));
   createArticle = (input: md.ArticleInput) => (this.requireWrite(), md.createArticle(this.db, input));
   updateArticle = (id: number, input: md.ArticleLocalInput) =>
     md.updateArticleLocal(this.db, id, input);
@@ -210,7 +221,7 @@ export class ErpService {
 /** Namen der Methoden, die die Oberfläche aufrufen darf. */
 export const IPC_METHODS = [
   'getSettings', 'saveSettings', 'setToken', 'testConnection', 'licenseStatus', 'activateLicense',
-  'listSuppliers', 'createSupplier', 'updateSupplier', 'listContacts', 'listArticles', 'createArticle', 'updateArticle',
+  'listSuppliers', 'createSupplier', 'updateSupplier', 'listContacts', 'contactCategories', 'countries', 'createContact', 'listArticles', 'createArticle', 'updateArticle',
   'articlesBelowMinStock', 'adjustStock', 'listMovements',
   'listOrders', 'getOrder', 'createOrder', 'updateOrder', 'deleteDraft', 'placeOrder', 'cancelOrder',
   'receiveGoods', 'listInvoices', 'recordInvoice', 'resolveUnclearInvoice',
