@@ -173,9 +173,8 @@ app.whenReady().then(() => {
     if (file) service.setOrderLogo(file);
     return file;
   });
-  // Vorschau im eigenen Fenster (eingebauter PDF-Betrachter); orderId null = Bestellvorlage mit Beispiel.
-  ipcMain.handle('erp:previewOrderPdf', async (e, orderId: number | null) => {
-    const pdf = orderId ? await service.orderPdf(orderId) : await service.templatePreviewPdf();
+  /** Zeigt ein PDF im eigenen Fenster (eingebauter PDF-Betrachter); die Temp-Datei wird beim Schließen entfernt. */
+  const showPdf = async (e: Electron.IpcMainInvokeEvent, pdf: Buffer, title: string) => {
     const file = join(app.getPath('temp'), `ERP-Vorschau-${Date.now()}.pdf`);
     writeFileSync(file, pdf);
     const parent = BrowserWindow.fromWebContents(e.sender) ?? undefined;
@@ -183,7 +182,7 @@ app.whenReady().then(() => {
       width: 900,
       height: 1100,
       parent,
-      title: orderId ? `Vorschau Bestellung ${service.getOrder(orderId).number}` : 'Vorschau Bestellvorlage',
+      title,
       webPreferences: { plugins: true, sandbox: true, contextIsolation: true, nodeIntegration: false },
     });
     preview.setMenuBarVisibility(false);
@@ -197,6 +196,28 @@ app.whenReady().then(() => {
     });
     await preview.loadURL(pathToFileURL(file).href);
     return true;
+  };
+  // orderId null = Bestellvorlage mit Beispiel.
+  ipcMain.handle('erp:previewOrderPdf', async (e, orderId: number | null) =>
+    showPdf(
+      e,
+      orderId ? await service.orderPdf(orderId) : await service.templatePreviewPdf(),
+      orderId ? `Vorschau Bestellung ${service.getOrder(orderId).number}` : 'Vorschau Bestellvorlage',
+    ));
+  ipcMain.handle('erp:previewDeliveryNotePdf', async (e, id: number) =>
+    showPdf(e, await service.deliveryNotePdf(id), `Vorschau Lieferschein ${service.getDeliveryNote(id).number}`));
+  ipcMain.handle('erp:saveDeliveryNotePdf', async (e, id: number) => {
+    const note = service.getDeliveryNote(id);
+    const win = BrowserWindow.fromWebContents(e.sender) ?? undefined;
+    const res = await dialog.showSaveDialog(win!, {
+      title: 'Lieferschein als PDF speichern',
+      defaultPath: `Lieferschein_${note.number}.pdf`,
+      filters: [{ name: 'PDF', extensions: ['pdf'] }],
+    });
+    if (res.canceled || !res.filePath) return null;
+    writeFileSync(res.filePath, await service.deliveryNotePdf(id));
+    void shell.openPath(res.filePath);
+    return res.filePath;
   });
 
   ipcMain.handle('erp:clearOrderLogo', () => (service.setOrderLogo(null), true));

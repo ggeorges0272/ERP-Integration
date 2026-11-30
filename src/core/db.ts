@@ -281,6 +281,40 @@ const MIGRATIONS: string[] = [
   ALTER TABLE purchase_orders ADD COLUMN mailed_to TEXT;
   ALTER TABLE purchase_orders ADD COLUMN mail_method TEXT;
   `,
+  // 10: Lieferscheine an Kunden (aus SevDesk-Auftragsbestätigung oder frei), mit Teillieferungen.
+  `
+  CREATE TABLE delivery_notes (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    number TEXT NOT NULL UNIQUE,
+    status TEXT NOT NULL DEFAULT 'draft',
+    customer_contact_id INTEGER NOT NULL REFERENCES contacts(id),
+    project_id INTEGER REFERENCES projects(id),
+    note_date TEXT,
+    contact_person TEXT,
+    delivery_address TEXT,
+    customer_reference TEXT,
+    shipping_method TEXT,
+    notes TEXT,
+    source_sevdesk_order_id TEXT,
+    source_order_number TEXT,
+    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+    updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+  );
+  CREATE TABLE delivery_note_lines (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    note_id INTEGER NOT NULL REFERENCES delivery_notes(id) ON DELETE CASCADE,
+    position INTEGER NOT NULL,
+    article_id INTEGER REFERENCES articles(id),
+    part_number TEXT,
+    description TEXT NOT NULL,
+    long_text TEXT,
+    quantity REAL NOT NULL,
+    unit TEXT,
+    source_pos_id TEXT
+  );
+  CREATE INDEX idx_delivery_notes_source ON delivery_notes(source_sevdesk_order_id);
+  CREATE INDEX idx_delivery_note_lines_note ON delivery_note_lines(note_id);
+  `,
 ];
 
 export function openDatabase(file: string): DB {

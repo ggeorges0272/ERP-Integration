@@ -64,6 +64,18 @@ export interface SevdeskSalesDocument {
   sumGross?: string | number;
 }
 
+/** Position eines Auftrags (Angebot/AB/Lieferschein) in SevDesk. */
+export interface SevdeskOrderPosition {
+  id: string;
+  positionNumber?: string | number;
+  name?: string | null;
+  /** Langtext, oft mit HTML. */
+  text?: string | null;
+  quantity?: string | number;
+  part?: { id: string } | null;
+  unity?: { id: string; name?: string } | null;
+}
+
 export interface SevdeskCategory {
   id: string;
   name: string;
@@ -269,6 +281,11 @@ export class SevdeskClient {
   /** Angebote, Auftragsbestätigungen und Lieferscheine an einen Kontakt. */
   listOrdersOf(contactId: string): Promise<SevdeskSalesDocument[]> {
     return this.listAll<SevdeskSalesDocument>('/Order', { 'contact[id]': contactId, 'contact[objectName]': 'Contact' });
+  }
+
+  /** Positionen eines Auftrags, z. B. einer Auftragsbestätigung (mit Einheit). */
+  listOrderPositions(orderId: string): Promise<SevdeskOrderPosition[]> {
+    return this.listAll<SevdeskOrderPosition>('/OrderPos', { 'order[id]': orderId, 'order[objectName]': 'Order', embed: 'unity' });
   }
 
   /** Legt einen Kontakt beliebiger Kategorie an: Organisation (name) oder Person (surename/familyname). */

@@ -4,6 +4,7 @@ import * as po from './purchasing';
 import * as pj from './projects';
 import * as sc from './schedule';
 import * as mail from './mail';
+import * as dn from './deliveryNotes';
 import { extractPdfLines, matchSupplier, parseQuoteText } from './quoteParser';
 import { outboxSummary, retryFailed } from './outbox';
 import {
@@ -18,7 +19,7 @@ import {
 } from './sync';
 import { SevdeskClient, DEFAULT_BASE_URL, FetchLike } from './sevdesk/client';
 import { readFileSync } from 'node:fs';
-import { renderOrderPdf, CompanyInfo, defaultHints, DEFAULT_INTRO } from './pdf';
+import { renderOrderPdf, renderDeliveryNotePdf, CompanyInfo, OrderTemplate, defaultHints, DEFAULT_INTRO } from './pdf';
 import { activateLicense, licenseStatus } from './license';
 
 /** Einstellungen, die die Oberfläche lesen und schreiben darf (ohne Token). */
@@ -42,6 +43,7 @@ export const EDITABLE_SETTINGS = [
   'company_tax_number',
   'company_tax_office',
   'order_prefix',
+  'delivery_prefix',
   'order_buyer_name',
   'order_buyer_phone',
   'order_buyer_email',
@@ -232,7 +234,7 @@ export class ErpService {
 
   // --- Projekte -----------------------------------------------------------------
   listProjects = (filter?: { status?: pj.ProjectStatus }) => pj.listProjects(this.db, filter);
-  getProject = (id: number) => pj.getProject(this.db, id);
+  getProject = (id: number) => ({ ...pj.getProject(this.db, id), deliveryNotes: dn.listDeliveryNotes(this.db, { project_id: id }) });
   createProject = (input: pj.ProjectInput) => (this.requireWrite(), pj.createProject(this.db, input));
   updateProject = (id: number, input: pj.ProjectInput) => pj.updateProject(this.db, id, input);
   setProjectStatus = (id: number, status: pj.ProjectStatus) => pj.setProjectStatus(this.db, id, status);
@@ -281,6 +283,34 @@ export class ErpService {
     const message = await this.orderMessage(id, input);
     mail.markOrderMailed(this.db, id, 'draft', message.to);
     return { eml: mail.buildEml(message), fileName: mail.orderPdfName(po.getOrder(this.db, id).number).replace(/\.pdf$/, '.eml') };
+  }
+
+  // --- Lieferscheine ------------------------------------------------------------------
+  listDeliveryNotes = (filter?: { project_id?: number; status?: dn.DeliveryNoteStatus }) => dn.listDeliveryNotes(this.db, filter);
+  getDeliveryNote = (id: number) => dn.getDeliveryNote(this.db, id);
+  createDeliveryNote = (input: dn.DeliveryNoteInput) => (this.requireWrite(), dn.createDeliveryNote(this.db, input));
+  updateDeliveryNote = (id: number, input: dn.DeliveryNoteInput) => dn.updateDeliveryNote(this.db, id, input);
+  deleteDeliveryDraft = (id: number) => (dn.deleteDeliveryDraft(this.db, id), true);
+  issueDeliveryNote = (id: number) => {
+    this.requireWrite();
+    const r = dn.issueDeliveryNote(this.db, id);
+    this.kickPush(); // Lagerabgang an SevDesk
+    return r;
+  };
+  cancelDeliveryNote = (id: number) => {
+    const r = dn.cancelDeliveryNote(this.db, id);
+    this.kickPush();
+    return r;
+  };
+  deliveryDefaults = (customerId: number) => dn.deliveryDefaults(this.db, customerId);
+  nextDeliveryNumber = () => dn.peekNextDeliveryNumber(this.db);
+  setNextDeliveryNumber = (next: number) => dn.setNextDeliveryNumber(this.db, next);
+  /** Positionen einer Auftragsbestätigung aus SevDesk mit offener Restmenge. */
+  deliverySourcePositions = (sevdeskOrderId: string) => dn.sourcePositions(this.db, this.client(), sevdeskOrderId);
+
+  deliveryNotePdf(id: number): Promise<Buffer> {
+    const { company, tpl } = this.letterhead();
+    return renderDeliveryNotePdf(dn.getDeliveryNote(this.db, id), company, tpl);
   }
 
   /** Liest ein Lieferantenangebot (PDF) und schlägt Kopfdaten, Lieferant und Positionen vor. */
@@ -358,6 +388,12 @@ export class ErpService {
   }
 
   private renderOrder(order: po.OrderDetail): Promise<Buffer> {
+    const { company, tpl } = this.letterhead();
+    return renderOrderPdf(order, company, tpl);
+  }
+
+  /** Firmendaten und Gestaltung (Logo, Besteller, Texte) für Bestellung und Lieferschein. */
+  private letterhead(): { company: CompanyInfo; tpl: OrderTemplate } {
     const s = this.getSettings();
     const company: CompanyInfo = {
       name: s.company_name || 'Ihre Firma',
@@ -383,7 +419,7 @@ export class ErpService {
       }
     }
     const d = s.orderTemplateDefaults;
-    return renderOrderPdf(order, company, {
+    return { company, tpl: {
       logo,
       buyerName: s.order_buyer_name || d.buyerName,
       buyerPhone: s.order_buyer_phone || d.buyerPhone,
@@ -392,7 +428,7 @@ export class ErpService {
       hints: s.order_hints || d.hints,
       closing: s.order_closing || undefined,
       confirmationBox: s.order_confirmation_box !== '0',
-    });
+    } };
   }
 
   // --- Sync -------------------------------------------------------------------
@@ -469,6 +505,8 @@ export const IPC_METHODS = [
   'setInvoiceProject', 'addProjectCost', 'deleteProjectCost', 'projectDocuments', 'linkProjectDocument', 'unlinkProjectDocument',
   'setProjectDocumentCounts',
   'listOrders', 'getOrder', 'orderDefaults', 'nextOrderNumber', 'setNextOrderNumber', 'orderLogoPreview', 'supplierContactPersons', 'createOrder', 'updateOrder', 'deleteDraft', 'placeOrder', 'cancelOrder',
+  'listDeliveryNotes', 'getDeliveryNote', 'createDeliveryNote', 'updateDeliveryNote', 'deleteDeliveryDraft', 'issueDeliveryNote',
+  'cancelDeliveryNote', 'deliveryDefaults', 'nextDeliveryNumber', 'setNextDeliveryNumber', 'deliverySourcePositions',
   'recordConfirmation', 'deliverySchedule', 'orderMail', 'sendOrderMail', 'setSmtpPassword', 'sendTestMail', 'receiveGoods', 'listInvoices', 'recordInvoice', 'resolveUnclearInvoice',
   'syncNow', 'syncStatus', 'outbox', 'retryFailed', 'recentEvents',
 ] as const satisfies readonly (keyof ErpService)[];

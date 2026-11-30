@@ -62,6 +62,91 @@ const GREY = '#6b6b6b';
 const LIGHT = '#e6e6e6';
 const LINE = '#bdbdbd';
 
+type Doc = InstanceType<typeof PDFDocument>;
+const LEFT = 57;
+const RIGHT = 545;
+
+function newDoc(title: string): { doc: Doc; done: Promise<Buffer> } {
+  const doc = new PDFDocument({ size: 'A4', margins: { top: 50, left: LEFT, right: 50, bottom: 110 }, bufferPages: true, info: { Title: title } });
+  const chunks: Buffer[] = [];
+  const done = new Promise<Buffer>((resolve, reject) => {
+    doc.on('data', (c: Buffer) => chunks.push(c));
+    doc.on('end', () => resolve(Buffer.concat(chunks)));
+    doc.on('error', reject);
+  });
+  return { doc, done };
+}
+
+/** Logo oben rechts, auch auf Folgeseiten. */
+function useLogo(doc: Doc, logo?: Buffer) {
+  const draw = () => {
+    if (!logo) return;
+    try {
+      doc.image(logo, RIGHT - 110, 28, { fit: [110, 55], align: 'right' });
+    } catch {
+      /* unlesbares Bild: ohne Logo weiter */
+    }
+  };
+  draw();
+  doc.on('pageAdded', draw);
+}
+
+/** Absenderzeile und Anschriftfeld (Fensterumschlag). */
+function drawAddress(doc: Doc, company: CompanyInfo, name: string, lines: (string | null | undefined)[]) {
+  const sender = [company.name, company.street, company.zipCity].filter(Boolean).join(' · ');
+  doc.font('Helvetica').fontSize(7).fillColor('#000').text(sender, LEFT, 122, { width: 250, lineBreak: false });
+  doc.moveTo(LEFT, 132).lineTo(LEFT + 250, 132).lineWidth(0.7).stroke('#000');
+  doc.font('Helvetica-Bold').fontSize(10).fillColor(GREY).text(name, LEFT, 140, { width: 250 });
+  doc.font('Helvetica').text(lines.filter(Boolean).join('\n'), LEFT, doc.y + 1, { width: 250, lineGap: 2 });
+}
+
+/** Infoblock rechts; leeres Label = Abstand. Liefert die Unterkante. */
+function drawInfo(doc: Doc, rows: [string, string, boolean?][]): number {
+  let iy = 135;
+  const ix = 355;
+  for (const [label, value, bold] of rows) {
+    if (!label) {
+      iy += 6;
+      continue;
+    }
+    if (!value) continue;
+    doc.font(bold ? 'Helvetica-Bold' : 'Helvetica').fontSize(7.5).fillColor('#000').text(label, ix, iy, { width: 80 });
+    doc.fillColor(bold ? '#000' : GREY).text(value, ix + 80, iy, { width: RIGHT - ix - 80, align: 'right' });
+    iy = Math.max(doc.y, iy + 10) + 1;
+  }
+  return iy;
+}
+
+/** Vierspaltige Fußzeile mit Firmendaten und „Seite x / y“ auf allen Seiten. */
+function drawFooter(doc: Doc, company: CompanyInfo) {
+  const width = RIGHT - LEFT;
+  const cols = [
+    [company.name, company.street, company.zipCity, company.country],
+    [company.phone ? `Tel. ${company.phone}` : '', company.email ? `E-Mail ${company.email}` : '', company.website ? `Web ${displayWebsite(company.website)}` : ''],
+    [company.owner ? `Inhaber ${company.owner}` : '', company.vatId ? `USt-IdNr. ${company.vatId}` : '', company.taxNumber ? `Steuer-Nr. ${company.taxNumber}` : ''],
+    [company.bankName ? `Bank ${company.bankName}` : '', company.iban ? `IBAN ${company.iban.replace(/\s+/g, '').replace(/(.{4})(?=.)/g, '$1 ')}` : '', company.bic ? `BIC ${company.bic}` : ''],
+  ].map((col) => col.filter(Boolean).join('\n'));
+  const range = doc.bufferedPageRange();
+  for (let i = range.start; i < range.start + range.count; i++) {
+    doc.switchToPage(i);
+    doc.page.margins.bottom = 0;
+    const colWidth = width / 4;
+    cols.forEach((text, k) =>
+      doc.font('Helvetica').fontSize(6.5).fillColor('#000').text(text, LEFT + k * colWidth, 755, { width: colWidth - 6, lineGap: 2 }),
+    );
+    doc.fillColor(GREY).text(`Seite ${i - range.start + 1} / ${range.count}`, LEFT, 805, { width, align: 'right' });
+  }
+}
+
+/** Langtext als Aufzählung: führende Striche/Punkte werden zu „•“. */
+function bulletsOf(longText: string | null | undefined): string[] {
+  return (longText ?? '')
+    .split('\n')
+    .map((t) => t.trim())
+    .filter(Boolean)
+    .map((t) => (/^[•\-*·]/.test(t) ? '• ' + t.replace(/^[•\-*·]\s*/, '') : t));
+}
+
 /** Erzeugt das Bestellschreiben an den Lieferanten im Aufbau der bisherigen Word-Vorlage. */
 export function renderOrderPdf(order: OrderDetail, company: CompanyInfo, tpl: OrderTemplate = {}): Promise<Buffer> {
   return new Promise((resolve, reject) => {
@@ -82,35 +167,15 @@ export function renderOrderPdf(order: OrderDetail, company: CompanyInfo, tpl: Or
     const pageBottom = 842 - 110;
     const s = order.supplier;
 
-    const drawLogo = () => {
-      if (!tpl.logo) return;
-      try {
-        doc.image(tpl.logo, right - 110, 28, { fit: [110, 55], align: 'right' });
-      } catch {
-        /* unlesbares Bild: ohne Logo weiter */
-      }
-    };
-    drawLogo();
-    doc.on('pageAdded', drawLogo);
+    useLogo(doc, tpl.logo);
 
     // --- Anschriftfeld ---------------------------------------------------------------------------
-    const sender = [company.name, company.street, company.zipCity].filter(Boolean).join(' · ');
-    doc.font('Helvetica').fontSize(7).fillColor('#000').text(sender, left, 122, { width: 250, lineBreak: false });
-    doc.moveTo(left, 132).lineTo(left + 250, 132).lineWidth(0.7).stroke('#000');
-    doc.font('Helvetica-Bold').fontSize(10).fillColor(GREY).text(s.name, left, 140, { width: 250 });
-    doc.font('Helvetica').text(
-      [
-        order.contact_person ? `z. Hd. ${order.contact_person}` : '',
-        s.street,
-        [s.zip, s.city].filter(Boolean).join(' '),
-        s.country && !/^deutschland$/i.test(s.country) ? s.country : '',
-      ]
-        .filter(Boolean)
-        .join('\n'),
-      left,
-      doc.y + 1,
-      { width: 250, lineGap: 2 },
-    );
+    drawAddress(doc, company, s.name, [
+      order.contact_person ? `z. Hd. ${order.contact_person}` : '',
+      s.street,
+      [s.zip, s.city].filter(Boolean).join(' '),
+      s.country && !/^deutschland$/i.test(s.country) ? s.country : '',
+    ]);
 
     // --- Infoblock rechts ---------------------------------------------------------------------------
     const info: [string, string, boolean?][] = [
@@ -124,18 +189,7 @@ export function renderOrderPdf(order: OrderDetail, company: CompanyInfo, tpl: Or
       ['Telefon', tpl.buyerPhone ?? ''],
       ['E-Mail', tpl.buyerEmail ?? ''],
     ];
-    let iy = 135;
-    const ix = 355;
-    for (const [label, value, bold] of info) {
-      if (!label) {
-        iy += 6;
-        continue;
-      }
-      if (!value) continue;
-      doc.font(bold ? 'Helvetica-Bold' : 'Helvetica').fontSize(7.5).fillColor('#000').text(label, ix, iy, { width: 80 });
-      doc.fillColor(bold ? '#000' : GREY).text(value, ix + 80, iy, { width: right - ix - 80, align: 'right' });
-      iy = Math.max(doc.y, iy + 10) + 1;
-    }
+    const iy = drawInfo(doc, info);
 
     // --- Betreff und Einleitung ---------------------------------------------------------------------------
     let y = Math.max(iy, doc.y) + 30;
@@ -173,11 +227,7 @@ export function renderOrderPdf(order: OrderDetail, company: CompanyInfo, tpl: Or
     };
     header();
     for (const l of order.lines) {
-      const bullets = (l.long_text ?? '')
-        .split('\n')
-        .map((t) => t.trim())
-        .filter(Boolean)
-        .map((t) => (/^[•\-*·]/.test(t) ? '• ' + t.replace(/^[•\-*·]\s*/, '') : t));
+      const bullets = bulletsOf(l.long_text);
       doc.font('Helvetica-Bold').fontSize(8.5);
       const titleH = doc.heightOfString(l.description, { width: descWidth });
       doc.font('Helvetica').fontSize(8.5);
@@ -287,23 +337,133 @@ export function renderOrderPdf(order: OrderDetail, company: CompanyInfo, tpl: Or
     }
     doc.font('Helvetica').fontSize(9).fillColor(GREY).text([tpl.buyerName, company.name].filter(Boolean).join('\n'), left + 3, y + 40);
 
-    // --- Fußzeile mit Seitenzahl ---------------------------------------------------------------------------
-    const cols = [
-      [company.name, company.street, company.zipCity, company.country],
-      [company.phone ? `Tel. ${company.phone}` : '', company.email ? `E-Mail ${company.email}` : '', company.website ? `Web ${displayWebsite(company.website)}` : ''],
-      [company.owner ? `Inhaber ${company.owner}` : '', company.vatId ? `USt-IdNr. ${company.vatId}` : '', company.taxNumber ? `Steuer-Nr. ${company.taxNumber}` : ''],
-      [company.bankName ? `Bank ${company.bankName}` : '', company.iban ? `IBAN ${company.iban.replace(/\s+/g, '').replace(/(.{4})(?=.)/g, '$1 ')}` : '', company.bic ? `BIC ${company.bic}` : ''],
-    ].map((col) => col.filter(Boolean).join('\n'));
-    const range = doc.bufferedPageRange();
-    for (let i = range.start; i < range.start + range.count; i++) {
-      doc.switchToPage(i);
-      doc.page.margins.bottom = 0;
-      const colWidth = width / 4;
-      cols.forEach((text, k) =>
-        doc.font('Helvetica').fontSize(6.5).fillColor('#000').text(text, left + k * colWidth, 755, { width: colWidth - 6, lineGap: 2 }),
-      );
-      doc.fillColor(GREY).text(`Seite ${i - range.start + 1} / ${range.count}`, left, 805, { width, align: 'right' });
-    }
+    drawFooter(doc, company);
     doc.end();
   });
+}
+
+/** Daten für den Lieferschein (aus deliveryNotes.getDeliveryNote). */
+export interface DeliveryNotePdfData {
+  number: string;
+  status: string;
+  note_date: string | null;
+  created_at: string;
+  contact_person: string | null;
+  delivery_address: string | null;
+  customer_reference: string | null;
+  shipping_method: string | null;
+  notes: string | null;
+  source_order_number: string | null;
+  project_number: string | null;
+  project_name: string | null;
+  customer: { name: string; customer_number: string | null; street: string | null; zip: string | null; city: string | null; country: string | null };
+  lines: { position: number; part_number: string | null; description: string; long_text: string | null; quantity: number; unit: string | null }[];
+}
+
+/** Lieferschein an den Kunden: gleiche Gestaltung wie die Bestellung, ohne Preise, mit Empfangsbestätigung. */
+export function renderDeliveryNotePdf(note: DeliveryNotePdfData, company: CompanyInfo, tpl: OrderTemplate = {}): Promise<Buffer> {
+  const { doc, done } = newDoc(`Lieferschein ${note.number}`);
+  const width = RIGHT - LEFT;
+  const pageBottom = 842 - 110;
+  useLogo(doc, tpl.logo);
+
+  // Lieferanschrift: eigene Angabe (erste Zeile = Name), sonst Adresse des Kunden.
+  const c = note.customer;
+  const custom = (note.delivery_address ?? '').split('\n').map((t) => t.trim()).filter(Boolean);
+  const [name, ...addr] = custom.length
+    ? custom
+    : [c.name, c.street, [c.zip, c.city].filter(Boolean).join(' '), c.country && !/^deutschland$/i.test(c.country) ? c.country : ''];
+  drawAddress(doc, company, name ?? c.name, [note.contact_person ? `z. Hd. ${note.contact_person}` : '', ...addr]);
+
+  const iy = drawInfo(doc, [
+    ['Lieferschein-Nr.', note.number, true],
+    ['Lieferdatum', deDate(note.note_date ?? note.created_at)],
+    ['Kunden-Nr.', c.customer_number ?? ''],
+    ['Ihre Bestellung', note.customer_reference ?? ''],
+    ['Unsere AB', note.source_order_number ?? ''],
+    ['Projekt', note.project_number ? [note.project_number, note.project_name].filter(Boolean).join(' · ') : ''],
+    ['Versandart', note.shipping_method ?? ''],
+    ['', ''],
+    ['Ansprechpartner', tpl.buyerName ?? ''],
+    ['Telefon', tpl.buyerPhone ?? ''],
+    ['E-Mail', tpl.buyerEmail ?? ''],
+  ]);
+
+  let y = Math.max(iy + 30, 240);
+  doc.font('Helvetica-Bold').fontSize(13).fillColor('#000').text(`Lieferschein Nr. ${note.number}`, LEFT, y);
+  if (note.status === 'cancelled') doc.fillColor('#b42318').fontSize(11).text('STORNIERT', LEFT + 300, y + 2);
+  y = doc.y + 14;
+  doc.font('Helvetica').fontSize(9.5).fillColor('#000').text('Sehr geehrte Damen und Herren,', LEFT, y, { width });
+  doc.moveDown(0.8).text('wir liefern Ihnen folgende Positionen:', { width });
+  y = doc.y + 14;
+
+  const col = { pos: LEFT + 3, art: LEFT + 30, desc: LEFT + 110, qty: 470, unit: 500 };
+  const descWidth = col.qty - col.desc - 40;
+  const header = () => {
+    doc.rect(LEFT, y, width, 15).fill(LIGHT);
+    doc.font('Helvetica-Bold').fontSize(8).fillColor('#000');
+    const ty = y + 4;
+    doc.text('Pos.', col.pos, ty);
+    doc.text('Art.-Nr.', col.art, ty);
+    doc.text('Bezeichnung', col.desc, ty);
+    doc.text('Menge', col.qty - 30, ty, { width: 50, align: 'right' });
+    doc.text('Einheit', col.unit + 4, ty);
+    y += 20;
+  };
+  const ensure = (h: number, withHeader = false) => {
+    if (y + h <= pageBottom) return;
+    doc.addPage();
+    y = 100;
+    if (withHeader) header();
+  };
+  header();
+  for (const l of note.lines) {
+    const bullets = bulletsOf(l.long_text);
+    doc.font('Helvetica-Bold').fontSize(8.5);
+    const titleH = doc.heightOfString(l.description, { width: descWidth });
+    doc.font('Helvetica').fontSize(8.5);
+    const bodyH = bullets.length ? doc.heightOfString(bullets.join('\n'), { width: descWidth, lineGap: 1.5 }) + 3 : 0;
+    const partH = l.part_number ? doc.heightOfString(l.part_number, { width: col.desc - col.art - 5 }) : 0;
+    ensure(Math.min(Math.max(titleH + bodyH, partH), pageBottom - 120) + 8, true);
+    doc.font('Helvetica').fontSize(8.5).fillColor('#000').text(String(l.position), col.pos, y);
+    doc.fillColor(GREY);
+    let rowEnd = y;
+    if (l.part_number) {
+      doc.text(l.part_number, col.art, y, { width: col.desc - col.art - 5 });
+      rowEnd = doc.y;
+    }
+    doc.font('Helvetica-Bold').fillColor('#000').text(qty(l.quantity), col.qty - 30, y, { width: 50, align: 'right' });
+    if (l.unit) doc.font('Helvetica').fillColor(GREY).text(l.unit, col.unit + 4, y, { width: RIGHT - col.unit - 4 });
+    doc.font('Helvetica-Bold').fillColor('#000').text(l.description, col.desc, y, { width: descWidth });
+    y = doc.y + 2;
+    doc.font('Helvetica').fillColor(GREY);
+    for (const b of bullets) {
+      ensure(12, true);
+      doc.text(b, col.desc, y, { width: descWidth, lineGap: 1.5 });
+      y = doc.y;
+    }
+    y = Math.max(y, rowEnd) + 6;
+  }
+  doc.moveTo(LEFT, y).lineTo(RIGHT, y).lineWidth(0.5).stroke(LINE);
+  y += 14;
+
+  if (note.notes) {
+    doc.font('Helvetica').fontSize(9);
+    ensure(doc.heightOfString(note.notes, { width }) + 10);
+    doc.fillColor('#000').text(note.notes, LEFT, y, { width });
+    y = doc.y + 10;
+  }
+
+  // Empfangsbestätigung
+  y += 16;
+  ensure(95);
+  doc.font('Helvetica').fontSize(9).fillColor('#000').text(tpl.closing || 'Mit freundlichen Grüßen', LEFT + 3, y);
+  doc.font('Helvetica').fontSize(9).fillColor(GREY).text([tpl.buyerName, company.name].filter(Boolean).join('\n'), LEFT + 3, y + 40);
+  doc.font('Helvetica-Bold').fillColor('#000').text('Ware vollständig und unbeschädigt erhalten:', 300, y, { width: RIGHT - 300 });
+  doc.moveTo(300, y + 50).lineTo(RIGHT, y + 50).lineWidth(0.7).stroke('#000');
+  doc.font('Helvetica').fontSize(7).text('Datum / Unterschrift / Name in Druckbuchstaben', 300, y + 54);
+
+  drawFooter(doc, company);
+  doc.end();
+  return done;
 }
