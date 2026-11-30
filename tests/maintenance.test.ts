@@ -10,7 +10,8 @@ import { enqueue, outboxHeldSince, releaseOutboxHold } from '../src/core/outbox'
 import { pushToSevdesk } from '../src/core/sync';
 import { SevdeskClient } from '../src/core/sevdesk/client';
 import { diagnosticReport } from '../src/core/diagnostics';
-import { createSupplier } from '../src/core/masterdata';
+import { createArticle, createSupplier } from '../src/core/masterdata';
+import { adjustStock } from '../src/core/purchasing';
 
 let dir: string;
 beforeEach(() => { dir = mkdtempSync(join(tmpdir(), 'erp-test-')); });
@@ -116,10 +117,11 @@ describe('Wiederherstellung', () => {
   it('hält offene Übertragungen aus der Sicherung an, bis sie freigegeben oder verworfen werden', async () => {
     const file = join(dir, 'erp.sqlite');
     const db = openDatabase(file);
-    enqueue(db, 'stock_delta', { articleId: 1, delta: 5 });
+    const art = createArticle(db, { name: 'Schraube', is_stock_item: true });
+    adjustStock(db, art.id, 5, 'Inventur');
     const b = createBackup(db, join(dir, 'sicherungen'), 'manuell');
     db.close();
-    expect(finishRestore(stageRestore(b.file, file), file)).toEqual({ pending: 1 });
+    expect(finishRestore(stageRestore(b.file, file), file)).toEqual({ pending: 2 }); // Artikel anlegen + Bestand
     const restored = openDatabase(file);
     expect(outboxHeldSince(restored)).toBeTruthy();
     // angehalten: kein Aufruf bei SevDesk
@@ -127,9 +129,16 @@ describe('Wiederherstellung', () => {
     const client = new SevdeskClient({ token: 't', fetch: (async (url: string) => { calls.push(url); throw new Error('nicht erwartet'); }) as never });
     expect(await pushToSevdesk(restored, client)).toEqual({ processed: 0, failed: 0, deferred: 0, held: true });
     expect(calls).toEqual([]);
-    expect(releaseOutboxHold(restored, true)).toBe(1);
+    // während der Sperre neu erfasst: bleibt beim Verwerfen erhalten
+    const later = enqueue(restored, 'create_contact', { contactId: 1 });
+    const restoredIds = (restored.prepare(`SELECT id FROM sync_outbox WHERE id != ? AND status = 'pending'`).all(later) as { id: number }[]).map((x) => x.id);
+    expect(releaseOutboxHold(restored, true)).toBe(restoredIds.length);
     expect(outboxHeldSince(restored)).toBeUndefined();
-    expect(restored.prepare(`SELECT status, last_error FROM sync_outbox`).get()).toMatchObject({ status: 'failed', last_error: expect.stringMatching(/Wiederherstellung verworfen/) });
+    const delta = restored.prepare(`SELECT status, last_error FROM sync_outbox WHERE type = 'stock_delta'`).get();
+    expect(delta).toMatchObject({ status: 'failed', last_error: expect.stringMatching(/Wiederherstellung verworfen/) });
+    expect(restored.prepare('SELECT status FROM sync_outbox WHERE id = ?').get(later)).toEqual({ status: 'pending' });
+    // Bewegung gilt als abgeglichen → der nächste Abgleich rechnet sie nicht erneut auf
+    expect(restored.prepare('SELECT synced FROM stock_movements').get()).toEqual({ synced: 1 });
     restored.close();
   });
 });

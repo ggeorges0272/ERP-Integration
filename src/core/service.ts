@@ -8,7 +8,7 @@ import * as mail from './mail';
 import * as dn from './deliveryNotes';
 import * as ts from './timesheets';
 import { extractPdfLines, matchSupplier, parseQuoteText } from './quoteParser';
-import { outboxHeldSince, outboxSummary, releaseOutboxHold, retryFailed } from './outbox';
+import { heldEntries, outboxHeldSince, outboxSummary, releaseOutboxHold, retryFailed } from './outbox';
 import { backupDirFor, createBackup, listBackups } from './backup';
 import {
   companyKeysFromSevdesk,
@@ -89,6 +89,8 @@ export interface SyncStatus {
   failed: number;
   /** Seit wann die Übertragung angehalten ist (nach Wiederherstellung einer Sicherung). */
   heldSince?: string;
+  /** Davon offene Aufträge aus der eingespielten Sicherung. */
+  heldEntries: number;
 }
 
 /** Programminfo für die Oberfläche (setzt der Hauptprozess). */
@@ -524,6 +526,7 @@ export class ErpService {
       pending: o.pending,
       failed: o.failed,
       heldSince: outboxHeldSince(this.db),
+      heldEntries: heldEntries(this.db).length,
     };
   }
 

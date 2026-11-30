@@ -73,34 +73,52 @@ export function sqlTime(d: Date): string {
  * (z. B. ein Bestands-Delta). Bis jemand sie geprüft hat, wird nichts an SevDesk gesendet.
  */
 export const OUTBOX_HOLD_KEY = 'outbox_hold_since';
+/** Höchste Outbox-ID aus der Sicherung: nur bis hierhin betrifft „Verwerfen“ die Aufträge. */
+const HOLD_MAX_ID_KEY = 'outbox_hold_max_id';
 
 export function holdOutbox(db: DB, now = new Date()): void {
+  const { m } = db.prepare(`SELECT COALESCE(MAX(id), 0) AS m FROM sync_outbox WHERE status = 'pending'`).get() as { m: number };
   setSetting(db, OUTBOX_HOLD_KEY, sqlTime(now));
+  setSetting(db, HOLD_MAX_ID_KEY, String(m));
 }
 
 export function outboxHeldSince(db: DB): string | undefined {
   return getSetting(db, OUTBOX_HOLD_KEY) || undefined;
 }
 
+/** Offene Aufträge, die aus der eingespielten Sicherung stammen. */
+export function heldEntries(db: DB): OutboxEntry[] {
+  if (!outboxHeldSince(db)) return [];
+  const maxId = Number(getSetting(db, HOLD_MAX_ID_KEY) || 0);
+  return db.prepare(`SELECT * FROM sync_outbox WHERE status = 'pending' AND id <= ? ORDER BY id`).all(maxId) as OutboxEntry[];
+}
+
 /**
- * Hebt die Sperre auf. Mit `discard` werden die offenen Aufträge als fehlgeschlagen markiert,
- * statt sie zu senden (sie lassen sich später gezielt erneut versuchen).
+ * Hebt die Sperre auf. Mit `discard` werden die offenen Aufträge aus der Sicherung als
+ * fehlgeschlagen markiert, statt sie zu senden; später erfasste Aufträge bleiben unberührt.
+ * Die zugehörigen Lagerbewegungen gelten danach als abgeglichen, sonst rechnete der nächste
+ * Abgleich sie erneut auf den SevDesk-Bestand.
  */
 export function releaseOutboxHold(db: DB, discard: boolean): number {
   let changed = 0;
   db.transaction(() => {
     if (discard) {
       const msg = 'Nach Wiederherstellung verworfen – vor erneutem Versuch in SevDesk prüfen, ob schon übertragen';
-      const invoices = db
-        .prepare(`SELECT payload FROM sync_outbox WHERE status = 'pending' AND type = 'supplier_invoice'`)
-        .all() as { payload: string }[];
-      for (const { payload } of invoices) {
-        const { invoiceId } = JSON.parse(payload);
-        db.prepare(`UPDATE supplier_invoices SET status = 'failed', error = ? WHERE id = ?`).run(msg, invoiceId);
+      for (const e of heldEntries(db)) {
+        const payload = JSON.parse(e.payload);
+        if (e.type === 'supplier_invoice') {
+          db.prepare(`UPDATE supplier_invoices SET status = 'failed', error = ? WHERE id = ?`).run(msg, payload.invoiceId);
+        }
+        if (e.type === 'stock_delta') {
+          const ids: number[] = payload.movementIds ?? [];
+          if (ids.length) db.prepare(`UPDATE stock_movements SET synced = 1 WHERE id IN (${ids.map(() => '?').join(',')})`).run(...ids);
+        }
+        db.prepare(`UPDATE sync_outbox SET status = 'failed', last_error = ? WHERE id = ?`).run(msg, e.id);
+        changed++;
       }
-      changed = db.prepare(`UPDATE sync_outbox SET status = 'failed', last_error = ? WHERE status = 'pending'`).run(msg).changes;
     }
     setSetting(db, OUTBOX_HOLD_KEY, '');
+    setSetting(db, HOLD_MAX_ID_KEY, '');
   })();
   return changed;
 }
