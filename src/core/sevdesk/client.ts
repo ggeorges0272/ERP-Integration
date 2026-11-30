@@ -24,7 +24,14 @@ export interface SevdeskContact {
   /** Freitext; die App legt hier beim Anlegen eine eindeutige Referenz ab. */
   description?: string | null;
   category?: { id: string } | null;
+  /** Bei Personen: die Organisation, zu der sie als Ansprechpartner gehören. */
+  parent?: { id: string } | null;
   update?: string;
+}
+
+export interface SevdeskCategory {
+  id: string;
+  name: string;
 }
 
 export interface SevdeskPart {
@@ -172,6 +179,17 @@ export class SevdeskClient {
       'category[objectName]': 'Category',
       depth: 1,
     });
+  }
+
+  /** Alle Kontakte (Organisationen und Personen) aller Kategorien. */
+  listContacts(): Promise<SevdeskContact[]> {
+    return this.listAll<SevdeskContact>('/Contact', { depth: 1 });
+  }
+
+  /** Kontaktkategorien (Kunde, Lieferant, Partner, Interessent und eigene). */
+  async listContactCategories(): Promise<SevdeskCategory[]> {
+    const res = await this.request<{ objects: SevdeskCategory[] }>('GET', '/Category', { query: { objectType: 'Contact' } });
+    return res.objects ?? [];
   }
 
   /** `ref` ist eine eindeutige Referenz, an der eine unbestätigte Anlage wiedererkannt wird. */

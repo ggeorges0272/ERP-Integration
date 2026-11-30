@@ -4,6 +4,7 @@ Lokale Desktop-Anwendung (Windows, macOS, Linux), die SevDesk um fehlende ERP-Fu
 erweitert. SevDesk bleibt die Buchhaltung; die App ergänzt den **Einkauf**:
 
 - Lieferanten und Artikel aus SevDesk übernehmen (neue werden auch in SevDesk angelegt)
+- Alle SevDesk-Kontakte (Kunden, Partner, Interessenten …) mit Filter nach Kategorie ansehen
 - Bestellungen anlegen, als PDF erzeugen und auslösen
 - Wareneingang buchen (auch Teillieferungen), Lagerbestand fortschreiben
 - Bestand als Delta an SevDesk übertragen (Abgänge durch SevDesk-Rechnungen bleiben erhalten)

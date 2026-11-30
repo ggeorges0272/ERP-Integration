@@ -94,6 +94,7 @@ export class ErpService {
   createSupplier = (input: md.SupplierInput) => (this.requireWrite(), md.createSupplier(this.db, input));
   updateSupplier = (id: number, input: Partial<md.SupplierInput>) => md.updateSupplier(this.db, id, input);
   listArticles = () => md.listArticles(this.db);
+  listContacts = () => md.listContacts(this.db);
   createArticle = (input: md.ArticleInput) => (this.requireWrite(), md.createArticle(this.db, input));
   updateArticle = (id: number, input: md.ArticleLocalInput) =>
     md.updateArticleLocal(this.db, id, input);
@@ -163,7 +164,7 @@ export class ErpService {
       const pull = await pullFromSevdesk(this.db, client);
       this.lastResult =
         `${push.processed} übertragen, ${push.failed} Fehler · ` +
-        `${pull.suppliers.created + pull.suppliers.updated} Lieferanten, ${pull.articles.created + pull.articles.updated} Artikel abgeglichen` +
+        `${pull.suppliers.created + pull.suppliers.updated} Lieferanten, ${pull.articles.created + pull.articles.updated} Artikel, ${pull.contacts} Kontakte abgeglichen` +
         (pull.suppliers.removed + pull.articles.removed
           ? `, ${pull.suppliers.removed + pull.articles.removed} in SevDesk gelöscht`
           : '');
@@ -209,7 +210,7 @@ export class ErpService {
 /** Namen der Methoden, die die Oberfläche aufrufen darf. */
 export const IPC_METHODS = [
   'getSettings', 'saveSettings', 'setToken', 'testConnection', 'licenseStatus', 'activateLicense',
-  'listSuppliers', 'createSupplier', 'updateSupplier', 'listArticles', 'createArticle', 'updateArticle',
+  'listSuppliers', 'createSupplier', 'updateSupplier', 'listContacts', 'listArticles', 'createArticle', 'updateArticle',
   'articlesBelowMinStock', 'adjustStock', 'listMovements',
   'listOrders', 'getOrder', 'createOrder', 'updateOrder', 'deleteDraft', 'placeOrder', 'cancelOrder',
   'receiveGoods', 'listInvoices', 'recordInvoice', 'resolveUnclearInvoice',

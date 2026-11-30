@@ -47,4 +47,4 @@ label { display: flex; flex-direction: column; gap: 4px; font-size: 13px; color:
 .hidden { display: none; }
 .totals { margin-left: auto; width: 320px; } .totals td { border: none; padding: 3px 10px; }
 .mt { margin-top: 12px; } .mt0 { margin-top: 0; } .m0 { margin: 0; }
-input.w70 { width: 70px; } input.w90 { width: 90px; } input.w110 { width: 110px; } .w170 { width: 170px; }
+input.w70 { width: 70px; } input.w90 { width: 90px; } input.w110 { width: 110px; } .w170 { width: 170px; } .w220 { width: 220px; }

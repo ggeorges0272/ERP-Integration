@@ -88,6 +88,7 @@ const views: Record<string, { label: string; render: View }> = {
   invoices: { label: 'Lieferantenrechnungen', render: invoicesView },
   articles: { label: 'Artikel & Lager', render: articlesView },
   suppliers: { label: 'Lieferanten', render: suppliersView },
+  contacts: { label: 'Kontakte', render: contactsView },
   sync: { label: 'Synchronisation', render: syncView },
   settings: { label: 'Einstellungen', render: settingsView },
 };
@@ -475,6 +476,39 @@ function otherArticlesTable(articles: any[]) {
 // ---------------------------------------------------------------------------
 // Lieferanten
 // ---------------------------------------------------------------------------
+
+// ---------------------------------------------------------------------------
+// Kontakte (alle Kategorien, nur lesend)
+// ---------------------------------------------------------------------------
+
+async function contactsView() {
+  const list = await api.call<any[]>('listContacts');
+  const categories = [...new Set(list.map((c) => c.category_name).filter(Boolean))].sort((a, b) => a.localeCompare(b, 'de'));
+  const category = h('select', {}, h('option', { value: '' }, 'Alle Kategorien'), categories.map((c) => h('option', { value: c }, c)));
+  const search = h('input', { type: 'search', placeholder: 'Name oder Kundennr. suchen', class: 'w220' });
+  const tbody = h('tbody', {});
+  const count = h('span', { class: 'muted' });
+  const render = () => {
+    const q = search.value.trim().toLowerCase();
+    const rows = list.filter((c) => (!category.value || c.category_name === category.value) &&
+      (!q || c.name.toLowerCase().includes(q) || (c.customer_number ?? '').toLowerCase().includes(q)));
+    tbody.replaceChildren(...rows.map((c) => h('tr', {},
+      h('td', {}, c.customer_number ?? ''), h('td', {}, c.name),
+      h('td', {}, c.category_name ?? ''),
+      h('td', { class: 'muted' }, c.is_person ? (c.parent_name ? `Ansprechpartner bei ${c.parent_name}` : 'Person') : 'Organisation'))));
+    count.textContent = `${rows.length} von ${list.length} Kontakten`;
+  };
+  category.addEventListener('change', render);
+  search.addEventListener('input', render);
+  render();
+  return h('div', {},
+    h('h1', {}, 'Kontakte'),
+    h('p', { class: 'muted' }, 'Alle Kontakte aus SevDesk, z. B. Kunden, Lieferanten, Partner und Interessenten. Bearbeitet werden sie in SevDesk; die App übernimmt Änderungen beim nächsten Sync.'),
+    list.length
+      ? h('div', {}, h('div', { class: 'toolbar' }, category, ' ', search, ' ', count),
+        h('table', {}, h('thead', {}, h('tr', {}, h('th', {}, 'Kundennr.'), h('th', {}, 'Name'), h('th', {}, 'Kategorie'), h('th', {}, 'Art'))), tbody))
+      : h('p', { class: 'muted' }, 'Noch keine Kontakte. Klicke auf „Jetzt synchronisieren“.'));
+}
 
 async function suppliersView() {
   const list = (await api.call<any[]>('listSuppliers')).filter((s) => !s.deleted_in_sevdesk);

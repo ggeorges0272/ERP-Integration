@@ -27,6 +27,13 @@ export class FakeSevdesk {
   breakBodyOnce = new Set<string>();
   /** POST-Pfade, die anlegen, deren Antwort aber verloren geht (einmalig). */
   loseCreateResponse = new Set<string>();
+  categories = [
+    { id: '2', name: 'Lieferant' },
+    { id: '3', name: 'Kunde' },
+    { id: '4', name: 'Partner' },
+    { id: '28', name: 'Interessent' },
+  ];
+  failCategories = false;
   private nextId = 1000;
 
   fetch: FetchLike = async (url, init) => {
@@ -53,6 +60,10 @@ export class FakeSevdesk {
     };
 
     if (method === 'GET' && path === '/Tools/bookkeepingSystemVersion') return json({ objects: { version: this.version } });
+    if (method === 'GET' && path === '/Category') {
+      if (this.failCategories) return json({ error: { message: 'kaputt' } }, 500);
+      return json({ objects: this.categories.filter((c) => u.searchParams.get('objectType') === 'Contact' && c) });
+    }
     if (method === 'GET' && path === '/Contact') {
       const cat = u.searchParams.get('category[id]');
       return page(this.contacts.filter((c) => !cat || String(c.category?.id) === cat));

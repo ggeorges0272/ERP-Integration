@@ -6,9 +6,12 @@ import {
   contactDisplayName,
   round,
   sameQuantity,
+  SevdeskCategory,
   SevdeskClient,
+  SevdeskContact,
   SevdeskError,
   SevdeskPart,
+  SUPPLIER_CATEGORY_ID,
   toBool,
   toNumber,
 } from './sevdesk/client';
@@ -102,6 +105,8 @@ function findInflightCreate(
 export interface PullResult {
   suppliers: { created: number; updated: number; removed: number };
   articles: { created: number; updated: number; removed: number };
+  /** Anzahl aller Kontakte in SevDesk (alle Kategorien). */
+  contacts: number;
 }
 
 export interface PushResult {
@@ -130,10 +135,17 @@ export async function pullFromSevdesk(db: DB, client: SevdeskClient): Promise<Pu
     }[]);
   const suppliersBefore = linkedBefore('suppliers');
   const articlesBefore = linkedBefore('articles');
-  const [contacts, parts] = await Promise.all([client.listSuppliers(), client.listParts()]);
+  const [allContacts, parts, categories] = await Promise.all([
+    client.listContacts(),
+    client.listParts(),
+    // Nur für die Anzeige; ein Fehler hier soll den Abgleich nicht verhindern.
+    client.listContactCategories().catch(() => [] as SevdeskCategory[]),
+  ]);
+  const contacts = allContacts.filter((c) => String(c.category?.id) === String(SUPPLIER_CATEGORY_ID));
   const result: PullResult = {
     suppliers: { created: 0, updated: 0, removed: 0 },
     articles: { created: 0, updated: 0, removed: 0 },
+    contacts: 0,
   };
 
   db.transaction(() => {
@@ -221,6 +233,8 @@ export async function pullFromSevdesk(db: DB, client: SevdeskClient): Promise<Pu
     };
     result.suppliers.removed = markRemoved('suppliers', suppliersBefore, new Set(contacts.map((c) => String(c.id))));
     result.articles.removed = markRemoved('articles', articlesBefore, new Set(parts.map((p) => String(p.id))));
+
+    result.contacts = mirrorContacts(db, allContacts, categories);
 
     setSetting(db, 'last_pull_at', new Date().toISOString());
     logEvent(db, 'sync.pull', 'Abgleich mit SevDesk', result);
@@ -397,4 +411,42 @@ async function processEntry(
     default:
       throw new Error(`Unbekannter Auftragstyp ${(entry as OutboxEntry).type}`);
   }
+}
+
+const DEFAULT_CATEGORY_NAMES: Record<string, string> = { '2': 'Lieferant', '3': 'Kunde', '4': 'Partner', '28': 'Interessent' };
+
+/** Spiegelt alle SevDesk-Kontakte in die Tabelle contacts (nur lesend, SevDesk ist führend). */
+function mirrorContacts(db: DB, contacts: SevdeskContact[], categories: SevdeskCategory[]): number {
+  const names = new Map<string, string>(Object.entries(DEFAULT_CATEGORY_NAMES));
+  for (const c of categories) if (c?.id != null && c.name) names.set(String(c.id), c.name);
+  const upsert = db.prepare(
+    `INSERT INTO contacts (sevdesk_id, name, customer_number, category_id, category_name, is_person, parent_sevdesk_id)
+     VALUES (@sevdesk_id, @name, @customer_number, @category_id, @category_name, @is_person, @parent_sevdesk_id)
+     ON CONFLICT(sevdesk_id) DO UPDATE SET name = excluded.name, customer_number = excluded.customer_number,
+       category_id = excluded.category_id, category_name = excluded.category_name, is_person = excluded.is_person,
+       parent_sevdesk_id = excluded.parent_sevdesk_id, deleted_in_sevdesk = 0, updated_at = datetime('now')`,
+  );
+  const seen = new Set<string>();
+  for (const c of contacts) {
+    const id = String(c.id);
+    seen.add(id);
+    const categoryId = c.category?.id != null ? String(c.category.id) : null;
+    upsert.run({
+      sevdesk_id: id,
+      name: contactDisplayName(c),
+      customer_number: c.customerNumber ?? null,
+      category_id: categoryId,
+      category_name: categoryId ? names.get(categoryId) ?? `Kategorie ${categoryId}` : null,
+      is_person: c.name ? 0 : 1,
+      parent_sevdesk_id: c.parent?.id != null ? String(c.parent.id) : null,
+    });
+  }
+  const mark = db.prepare(`UPDATE contacts SET deleted_in_sevdesk = 1, updated_at = datetime('now') WHERE id = ?`);
+  for (const row of db.prepare('SELECT id, sevdesk_id FROM contacts WHERE deleted_in_sevdesk = 0').all() as {
+    id: number;
+    sevdesk_id: string;
+  }[]) {
+    if (!seen.has(row.sevdesk_id)) mark.run(row.id);
+  }
+  return contacts.length;
 }
