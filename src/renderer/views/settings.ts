@@ -193,7 +193,7 @@ export async function settingsView() {
           if (token.value) await run(() => api.call('setToken', token.value));
           const r = await run(() => api.call('testConnection'));
           if (r) {
-            toast(`Verbindung ok (Buchhaltung ${r.bookkeepingVersion})`);
+            toast(`Verbindung zu ${r.system} ok (${r.detail})`);
             await run(() => api.call('syncNow'));
             refreshFooter();
             go('settings'); // Firmendaten aus SevDesk neu anzeigen
