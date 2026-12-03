@@ -100,6 +100,8 @@ export function parseAmount(raw: string): number | null {
 
 const MONEY = /^-?(?:\d{1,3}(?:[.\s]\d{3})+|\d+)(?:,\d{2,4})?\s*(?:€|EUR)?$|^-?(?:\d{1,3}(?:,\d{3})+|\d+)\.\d{2}\s*(?:€|EUR)?$/i;
 const UNIT = /^(?:stk\.?|st\.?|stück|stck\.?|pcs\.?|pc\.?|psch\.?|pauschal|pausch\.?|lfm\.?|m|mm|m²|m2|qm|kg|g|t|l|h|std\.?|stunden?|satz|set|paar|pa|rolle|ve|pak\.?|karton|lot)$/i;
+/** Messwert-Einheiten technischer Spalten (keine Bestellmengen). */
+const MEASURE = /^(?:mm|cm|µm|km|kg|g|t|ml|w|kw|v|nm|bar|°|mm²|m³)$/i;
 const STOP = /^(?:zwischen)?summe|^gesamt|^netto|^nettobetrag|^mwst|^ust\.?|^umsatzsteuer|^zzgl|^brutto|^endbetrag|^übertrag|^seite\s+\d|^zahlungs|^liefer(?:zeit|bedingung)|^bankverbindung|^iban|^gültig|^∑|^unverbindliche\s+preis|^gesamtnachlass|^rabatt\b|^angebotssumme/i;
 
 function isoDate(d: string, m: string, y: string): string | null {
@@ -200,22 +202,34 @@ function parsePositionLine(line: string): { line: ParsedQuoteLine; mismatch: { l
   if (amounts.length < 2) return null;
   const total = amounts[0];
   // Einzelpreis und Menge suchen, die zusammen (ggf. mit Rabatt) den Gesamtpreis ergeben.
-  // Der Preis nächst am Gesamtpreis gewinnt (z. B. rabattierter Preis vor Listenpreis), die Menge
-  // nächst links vom Preis (dazwischen dürfen technische Spalten wie „40 kg“ stehen).
+  // Der Preis nächst am Gesamtpreis gewinnt (rabattierter Preis vor Listenpreis). Die Menge ist die
+  // nächste Zahl links vom Preis; übersprungen werden nur Messwert-Spalten („40 kg“, „1300 mm“,
+  // „±0.03mm“), Listenpreise und Rabatte. Passt die erste echte Mengen-Zahl nicht, wird die Zeile
+  // verworfen, statt Zahlen aus der Bezeichnung zu nehmen.
+  const quantityFor = (price: { i: number; v: number }, factor: number): { qtyIdx: number; quantity: number } | null => {
+    for (let i = price.i - 1; i >= 0; i--) {
+      const t = tokens[i];
+      if (/%$/.test(t) || (MONEY.test(t) && /€|EUR/i.test(t)) || MEASURE.test(t) || UNIT.test(t) || /^[±~]\s*\d/.test(t)) continue;
+      const inline = /^(\d+(?:[.,]\d+)?)\s*([A-Za-zäöüµ°²³]{1,8}\.?)?$/.exec(t);
+      if (!inline) return null;
+      const next = tokens[i + 1];
+      // Zahl mit Messeinheit: Menge, falls die Rechnung aufgeht, sonst technische Spalte.
+      const measured = (inline[2] && MEASURE.test(inline[2])) || (!inline[2] && i + 1 < price.i && next !== undefined && MEASURE.test(next));
+      const q = parseAmount(inline[1]);
+      if (q && q > 0 && close(q * price.v * factor, total.v)) return { qtyIdx: i, quantity: q };
+      if (!measured) return null;
+    }
+    return null;
+  };
   let found: { price: { i: number; v: number }; factor: number; qtyIdx: number; quantity: number } | null = null;
-  for (const price of amounts.slice(1)) {
+  for (const price of amounts.slice(1, 3)) {
     const discount = tokens.slice(price.i + 1, total.i).find((t) => /%$/.test(t));
     const factor = discount ? 1 - (parseAmount(discount.replace('%', '')) ?? 0) / 100 : 1;
-    for (let i = price.i - 1; i >= 0; i--) {
-      const m = /^(\d+(?:[.,]\d+)?)\s*([A-Za-zäöü²]{1,8}\.?)?$/.exec(tokens[i]);
-      if (!m) continue;
-      const q = parseAmount(m[1]);
-      if (q && q > 0 && close(q * price.v * factor, total.v)) {
-        found = { price, factor, qtyIdx: i, quantity: q };
-        break;
-      }
+    const q = quantityFor(price, factor);
+    if (q) {
+      found = { price, factor, ...q };
+      break;
     }
-    if (found) break;
   }
   // Preis pro 100 Stück o. ä. und andere Formen lassen wir lieber weg.
   if (!found || found.qtyIdx < 1) return null;
