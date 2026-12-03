@@ -193,6 +193,8 @@ function parsePositionLine(line: string): { line: ParsedQuoteLine; mismatch: { l
       if (amounts.length >= 2) break;
       // Am Zeilenende nur kurze Textspalten zulassen, keinen Fließtext.
       if (amounts.length === 0 || ++skippedText > 3 || t.length > 20) return null;
+      // Zahl direkt davor gehört zur Textspalte („2 Wochen“, „3 Tage“), ist also kein Preis.
+      if (i > 0 && /^\d+$/.test(tokens[i - 1])) i--;
       continue;
     }
     const v = parseAmount(t);

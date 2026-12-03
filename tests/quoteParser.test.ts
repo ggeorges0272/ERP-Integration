@@ -112,6 +112,8 @@ describe('Angebot auslesen', () => {
   it('nimmt keine Zahlen aus der Bezeichnung als Menge, nur weil die Rechnung dann aufgeht', () => {
     const q = parseQuoteText(['1   Motor Typ   2   1 Stk   50,00 €   100,00 €', 'Nettobetrag   100,00 €']);
     expect(q.lines).toEqual([]);
+    // „2 Wochen“ (Lieferzeit) liefert keinen Preis
+    expect(parseQuoteText(['1   Motor   2 Stk   50,00   2 Wochen   100,00']).lines[0]).toMatchObject({ description: 'Motor', quantity: 2, unit_price_net: 50, total_net: 100 });
     // Menge mit Messeinheit direkt vor dem Preis bleibt eine Menge
     expect(parseQuoteText(['1   Kabel   5   m   12,00 €   60,00 €']).lines[0]).toMatchObject({ quantity: 5, unit: 'm', total_net: 60 });
   });
