@@ -267,7 +267,12 @@ app.whenReady().then(() => {
   ipcMain.handle('erp:parseQuote', async (_e, file: string) => {
     const full = resolve(String(file ?? ''));
     if (!full.startsWith(resolve(dataDir) + sep)) throw new Error('Datei liegt nicht im Datenordner');
-    return service.parseQuote(full);
+    try {
+      return await service.parseQuote(full);
+    } catch (e) {
+      log.error('angebot', 'Angebot nicht auslesbar', e);
+      throw e;
+    }
   });
 
   // Bestell-Mail als Entwurf: .eml im Datenordner ablegen und im Standard-Mailprogramm öffnen.

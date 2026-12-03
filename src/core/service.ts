@@ -351,7 +351,10 @@ export class ErpService {
     const lines = await extractPdfLines(readFileSync(file));
     const parsed = parseQuoteText(lines);
     const supplier = matchSupplier(lines, md.listSuppliers(this.db).filter((s) => !s.deleted_in_sevdesk));
-    return { ...parsed, supplier_id: supplier?.id ?? null, supplier_name: supplier?.name ?? null };
+    const warnings = supplier
+      ? parsed.warnings
+      : [...parsed.warnings, 'Lieferant nicht erkannt – bitte auswählen (ggf. erst unter Kontakte als Lieferant anlegen).'];
+    return { ...parsed, warnings, supplier_id: supplier?.id ?? null, supplier_name: supplier?.name ?? null };
   }
 
   setSmtpPassword(password: string): void {
