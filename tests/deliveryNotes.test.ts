@@ -14,6 +14,7 @@ import {
   sourcePositions,
   updateDeliveryNote,
 } from '../src/core/deliveryNotes';
+import { SevdeskConnector } from '../src/core/accounting';
 import { renderDeliveryNotePdf } from '../src/core/pdf';
 import { SevdeskClient } from '../src/core/sevdesk/client';
 import { FakeSevdesk } from './fakeSevdesk';
@@ -108,7 +109,7 @@ describe('Lieferscheine', () => {
       { id: '92', order: { id: '10' }, positionNumber: 2, name: 'Rabatt', quantity: '0' },
       { id: '99', order: { id: '11' }, positionNumber: 0, name: 'fremd', quantity: '1' },
     );
-    let pos = await sourcePositions(db, client, '10');
+    let pos = await sourcePositions(db, new SevdeskConnector(client), '10');
     expect(pos.map((p) => [p.position, p.description, p.open])).toEqual([[1, 'Spannelement', 20], [2, 'Vorrichtung Typ IV', 2]]);
     expect(pos[0]).toMatchObject({ article_id: art, part_number: 'SP-1' });
     expect(pos[1]).toMatchObject({ unit: 'Stk', long_text: 'Grundplatte S355\n• gefräst' });
@@ -126,13 +127,13 @@ describe('Lieferscheine', () => {
       lines: [{ ...pos[0], quantity: 12 }, { ...pos[1], quantity: 2 }],
     });
     // Entwürfe zählen noch nicht als geliefert
-    expect((await sourcePositions(db, client, '10'))[0].open).toBe(20);
+    expect((await sourcePositions(db, new SevdeskConnector(client), '10'))[0].open).toBe(20);
     issueDeliveryNote(db, first.id);
-    pos = await sourcePositions(db, client, '10');
+    pos = await sourcePositions(db, new SevdeskConnector(client), '10');
     expect(pos.map((p) => [p.delivered, p.open])).toEqual([[12, 8], [2, 0]]);
     expect(getArticle(db, art).stock).toBe(88);
     cancelDeliveryNote(db, first.id);
-    expect((await sourcePositions(db, client, '10'))[0].open).toBe(20);
+    expect((await sourcePositions(db, new SevdeskConnector(client), '10'))[0].open).toBe(20);
   });
 
   it('erzeugt das Lieferschein-PDF', async () => {

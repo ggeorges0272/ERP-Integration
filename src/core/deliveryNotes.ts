@@ -4,7 +4,7 @@ import { DB, getSetting, logEvent, setSetting } from './db';
 import { getArticle } from './masterdata';
 import { enqueue } from './outbox';
 import { isoToday } from './purchasing';
-import { SevdeskClient, SevdeskOrderPosition } from './sevdesk/client';
+import type { AccountingConnector, OrderPosition } from './accounting/connector';
 
 export type DeliveryNoteStatus = 'draft' | 'issued' | 'cancelled';
 
@@ -374,8 +374,8 @@ function stripHtml(s: string | null | undefined): string | null {
  * Positionen einer Auftragsbestätigung aus SevDesk mit bereits gelieferter und offener Menge.
  * Geliefert zählt nur, was auf ausgestellten (nicht stornierten) Lieferscheinen zu dieser AB steht.
  */
-export async function sourcePositions(db: DB, client: SevdeskClient, sevdeskOrderId: string): Promise<SourcePosition[]> {
-  const positions = await client.listOrderPositions(sevdeskOrderId);
+export async function sourcePositions(db: DB, connector: AccountingConnector, sevdeskOrderId: string): Promise<SourcePosition[]> {
+  const positions = await connector.orderPositions(sevdeskOrderId);
   const delivered = new Map(
     (
       db
@@ -387,21 +387,21 @@ export async function sourcePositions(db: DB, client: SevdeskClient, sevdeskOrde
     ).map((r) => [r.pos, r.qty]),
   );
   const articleBySevdesk = db.prepare('SELECT id, part_number FROM articles WHERE sevdesk_id = ?');
-  // SevDesk zählt positionNumber je nach Beleg ab 0 oder 1 – sortieren und neu durchnummerieren.
-  const sorted = [...positions].sort((a, b) => Number(a.positionNumber ?? 0) - Number(b.positionNumber ?? 0));
+  // Zählung je nach Programm/Beleg ab 0 oder 1 – sortieren und neu durchnummerieren.
+  const sorted = [...positions].sort((a, b) => a.sort - b.sort);
   return sorted
-    .map((p: SevdeskOrderPosition, i) => {
-      const ordered = Number(p.quantity ?? 0);
-      const article = p.part?.id ? (articleBySevdesk.get(String(p.part.id)) as { id: number; part_number: string | null } | undefined) : undefined;
+    .map((p: OrderPosition, i) => {
+      const ordered = p.quantity;
+      const article = p.articleId ? (articleBySevdesk.get(p.articleId) as { id: number; part_number: string | null } | undefined) : undefined;
       const done = delivered.get(String(p.id)) ?? 0;
       return {
-        source_pos_id: String(p.id),
+        source_pos_id: p.id,
         position: i + 1,
         article_id: article?.id ?? null,
         part_number: article?.part_number ?? null,
         description: (p.name ?? '').trim() || stripHtml(p.text)?.split('\n')[0] || 'Position',
         long_text: p.name ? stripHtml(p.text) : null,
-        unit: p.unity?.name ?? null,
+        unit: p.unitName,
         ordered,
         delivered: done,
         open: Math.max(0, Math.round((ordered - done) * 1000) / 1000),

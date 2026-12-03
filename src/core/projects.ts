@@ -1,5 +1,6 @@
 import { DB, getSetting, logEvent, setSetting } from './db';
-import { round, SevdeskClient, SevdeskSalesDocument } from './sevdesk/client';
+import { round } from './sevdesk/client';
+import type { AccountingConnector, CustomerDocument } from './accounting/connector';
 import { deliveryInfo, DeliveryInfo } from './schedule';
 import { projectHours, ProjectHours } from './timesheets';
 
@@ -135,27 +136,6 @@ const num = (v: unknown) => {
 };
 
 /** Wandelt einen SevDesk-Beleg in die gespeicherte Kurzform. */
-export function toDocument(type: DocType, d: SevdeskSalesDocument) {
-  const kind = (type === 'Invoice' ? d.invoiceType : d.orderType) ?? null;
-  let sumNet = round(num(d.sumNet), 2);
-  let sumGross = round(num(d.sumGross), 2);
-  // Stornorechnungen mindern den Umsatz, egal mit welchem Vorzeichen SevDesk sie liefert.
-  if (kind === 'SR') {
-    sumNet = -Math.abs(sumNet);
-    sumGross = -Math.abs(sumGross);
-  }
-  return {
-    sevdesk_type: type,
-    sevdesk_id: String(d.id),
-    kind,
-    number: (type === 'Invoice' ? d.invoiceNumber : d.orderNumber) ?? null,
-    doc_date: ((type === 'Invoice' ? d.invoiceDate : d.orderDate) ?? '').slice(0, 10) || null,
-    status: d.status == null ? null : String(d.status),
-    sum_net: sumNet,
-    sum_gross: sumGross,
-  };
-}
-
 /** Ob ein Beleg standardmäßig in die Kalkulation eingeht. */
 export function countsByDefault(doc: { sevdesk_type: DocType; kind: string | null; status: string | null }): boolean {
   if (doc.sevdesk_type === 'Invoice') return doc.status !== '100' && doc.kind !== 'MA';
@@ -324,7 +304,7 @@ function customerSevdeskId(db: DB, projectId: number): string {
   return c.sevdesk_id;
 }
 
-export interface AvailableDocument extends ReturnType<typeof toDocument> {
+export interface AvailableDocument extends CustomerDocument {
   linked: boolean;
   /** Bereits einem anderen Projekt zugeordnet (Projektnummer). */
   otherProject: string | null;
@@ -334,10 +314,9 @@ export interface AvailableDocument extends ReturnType<typeof toDocument> {
  * Holt Angebote, Aufträge und Rechnungen des Kunden aus SevDesk, aktualisiert die verknüpften Belege
  * dieses Projekts und liefert alle Belege des Kunden zur Auswahl.
  */
-export async function refreshProjectDocuments(db: DB, client: SevdeskClient, projectId: number): Promise<AvailableDocument[]> {
+export async function refreshProjectDocuments(db: DB, connector: AccountingConnector, projectId: number): Promise<AvailableDocument[]> {
   const contactId = customerSevdeskId(db, projectId);
-  const [invoices, orders] = await Promise.all([client.listInvoicesOf(contactId), client.listOrdersOf(contactId)]);
-  const all = [...invoices.map((d) => toDocument('Invoice', d)), ...orders.map((d) => toDocument('Order', d))];
+  const all = await connector.customerDocuments(contactId);
   const key = (t: string, id: string) => `${t}:${id}`;
   const byKey = new Map(all.map((d) => [key(d.sevdesk_type, d.sevdesk_id), d]));
 
@@ -373,7 +352,7 @@ export async function refreshProjectDocuments(db: DB, client: SevdeskClient, pro
 }
 
 /** Verknüpft einen Kundenbeleg (aus refreshProjectDocuments) mit dem Projekt. */
-export function linkDocument(db: DB, projectId: number, doc: ReturnType<typeof toDocument>): ProjectDetail {
+export function linkDocument(db: DB, projectId: number, doc: CustomerDocument): ProjectDetail {
   getProjectRow(db, projectId);
   if (doc.sevdesk_type !== 'Invoice' && doc.sevdesk_type !== 'Order') throw new Error('Unbekannter Belegtyp');
   if (!doc.sevdesk_id) throw new Error('Beleg ohne SevDesk-ID');
@@ -413,7 +392,7 @@ export function setDocumentCounts(db: DB, documentId: number, counts: boolean): 
 }
 
 /** Aktualisiert die Belege aller offenen Projekte (beim Abgleich). Fehler einzelner Projekte stoppen nichts. */
-export async function refreshOpenProjects(db: DB, client: SevdeskClient): Promise<number> {
+export async function refreshOpenProjects(db: DB, connector: AccountingConnector): Promise<number> {
   const ids = db
     .prepare(
       `SELECT DISTINCT p.id FROM projects p JOIN project_documents d ON d.project_id = p.id WHERE p.status = 'open'`,
@@ -422,7 +401,7 @@ export async function refreshOpenProjects(db: DB, client: SevdeskClient): Promis
   let ok = 0;
   for (const { id } of ids) {
     try {
-      await refreshProjectDocuments(db, client, id);
+      await refreshProjectDocuments(db, connector, id);
       ok++;
     } catch (e) {
       logEvent(db, 'project.refresh_failed', `Projekt ${id}: Belege nicht aktualisiert (${(e as Error).message})`);

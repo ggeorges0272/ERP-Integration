@@ -12,9 +12,9 @@ import {
   refreshProjectDocuments,
   setDocumentCounts,
   setOrderProject,
-  toDocument,
   updateProject,
 } from '../src/core/projects';
+import { SevdeskConnector, sevdeskDocument } from '../src/core/accounting';
 import { SevdeskClient } from '../src/core/sevdesk/client';
 import { FakeSevdesk } from './fakeSevdesk';
 
@@ -46,11 +46,11 @@ describe('Projekte', () => {
     const p = createProject(db, { name: 'Vorrichtungen', customer_contact_id: customer() });
     const s = createSupplier(db, { name: 'Vinyas' });
     // Umsatz: Angebot 60.000, Auftragsbestätigung 58.000 (gilt als Plan), Abschlag 29.000 + Schluss 29.000
-    linkDocument(db, p.id, toDocument('Order', { id: '1', orderType: 'AN', orderNumber: 'AN-1', status: '500', sumNet: '60000', sumGross: '71400' }));
-    linkDocument(db, p.id, toDocument('Order', { id: '2', orderType: 'AB', orderNumber: 'AB-1', status: '500', sumNet: '58000', sumGross: '69020' }));
-    linkDocument(db, p.id, toDocument('Invoice', { id: '3', invoiceType: 'AR', invoiceNumber: 'RE-1', status: '1000', sumNet: '29000', sumGross: '34510' }));
-    linkDocument(db, p.id, toDocument('Invoice', { id: '4', invoiceType: 'RE', invoiceNumber: 'RE-2', status: '200', sumNet: '29000', sumGross: '34510' }));
-    linkDocument(db, p.id, toDocument('Invoice', { id: '5', invoiceType: 'RE', invoiceNumber: 'Entwurf', status: '100', sumNet: '999', sumGross: '999' }));
+    linkDocument(db, p.id, sevdeskDocument('Order', { id: '1', orderType: 'AN', orderNumber: 'AN-1', status: '500', sumNet: '60000', sumGross: '71400' }));
+    linkDocument(db, p.id, sevdeskDocument('Order', { id: '2', orderType: 'AB', orderNumber: 'AB-1', status: '500', sumNet: '58000', sumGross: '69020' }));
+    linkDocument(db, p.id, sevdeskDocument('Invoice', { id: '3', invoiceType: 'AR', invoiceNumber: 'RE-1', status: '1000', sumNet: '29000', sumGross: '34510' }));
+    linkDocument(db, p.id, sevdeskDocument('Invoice', { id: '4', invoiceType: 'RE', invoiceNumber: 'RE-2', status: '200', sumNet: '29000', sumGross: '34510' }));
+    linkDocument(db, p.id, sevdeskDocument('Invoice', { id: '5', invoiceType: 'RE', invoiceNumber: 'Entwurf', status: '100', sumNet: '999', sumGross: '999' }));
     // Kosten: Bestellung 35.000, davon 17.500 berechnet; stornierte Bestellung zählt nicht
     const o = createOrder(db, { supplier_id: s.id, project_id: p.id, lines: [{ description: 'Vorrichtung', quantity: 2, unit_price_net: 17500 }] });
     placeOrder(db, o.id);
@@ -102,7 +102,7 @@ describe('Projekte', () => {
   });
 
   it('wertet Stornorechnungen als Minderung', () => {
-    const doc = toDocument('Invoice', { id: '9', invoiceType: 'SR', sumNet: '1000', sumGross: '1190' });
+    const doc = sevdeskDocument('Invoice', { id: '9', invoiceType: 'SR', sumNet: '1000', sumGross: '1190' });
     expect(doc.sum_net).toBe(-1000);
   });
 
@@ -114,18 +114,18 @@ describe('Projekte', () => {
     fake.salesInvoices.push({ id: '11', contact: { id: '900' }, invoiceType: 'RE', invoiceNumber: 'RE-11', invoiceDate: '2026-11-25', status: '200', sumNet: '500', sumGross: '595' });
     fake.salesInvoices.push({ id: '12', contact: { id: '777' }, invoiceType: 'RE', invoiceNumber: 'fremd', status: '200', sumNet: '1', sumGross: '1' });
 
-    let docs = await refreshProjectDocuments(db, client, p.id);
+    let docs = await refreshProjectDocuments(db, new SevdeskConnector(client), p.id);
     expect(docs.map((d) => d.number)).toEqual(['RE-11', 'AB-10']);
     expect(docs[1].doc_date).toBe('2026-11-20');
     linkDocument(db, p.id, docs[0]);
     linkDocument(db, p.id, docs[1]);
     expect(() => linkDocument(db, q.id, docs[0])).toThrow(/Projekt P-/);
-    expect((await refreshProjectDocuments(db, client, q.id))[0].otherProject).toBe(p.number);
+    expect((await refreshProjectDocuments(db, new SevdeskConnector(client), q.id))[0].otherProject).toBe(p.number);
 
     // Änderung in SevDesk wird übernommen, gelöschter Beleg zählt nicht mehr
     fake.salesInvoices[0].sumNet = '800';
     fake.salesOrders.length = 0;
-    docs = await refreshProjectDocuments(db, client, p.id);
+    docs = await refreshProjectDocuments(db, new SevdeskConnector(client), p.id);
     expect(docs.every((d) => d.linked)).toBe(true);
     const f = getProject(db, p.id);
     expect(f.documents.find((d) => d.number === 'AB-10')?.deleted_in_sevdesk).toBe(1);
@@ -135,12 +135,12 @@ describe('Projekte', () => {
 
   it('braucht einen in SevDesk angelegten Kunden für Belege und sperrt Kundenwechsel mit Belegen', async () => {
     const p = createProject(db, { name: 'Ohne Kunde' });
-    await expect(refreshProjectDocuments(db, client, p.id)).rejects.toThrow(/Kunden/);
+    await expect(refreshProjectDocuments(db, new SevdeskConnector(client), p.id)).rejects.toThrow(/Kunden/);
     const local = createProject(db, { name: 'Lokal', customer_contact_id: customer(null) });
-    await expect(refreshProjectDocuments(db, client, local.id)).rejects.toThrow(/noch nicht in SevDesk/);
+    await expect(refreshProjectDocuments(db, new SevdeskConnector(client), local.id)).rejects.toThrow(/noch nicht in SevDesk/);
 
     const r = createProject(db, { name: 'Mit Beleg', customer_contact_id: customer('901') });
-    linkDocument(db, r.id, toDocument('Invoice', { id: '1', invoiceType: 'RE', status: '200', sumNet: 1, sumGross: 1 }));
+    linkDocument(db, r.id, sevdeskDocument('Invoice', { id: '1', invoiceType: 'RE', status: '200', sumNet: 1, sumGross: 1 }));
     expect(() => updateProject(db, r.id, { name: 'Mit Beleg', customer_contact_id: customer('902') })).toThrow(/Kunde/);
     expect(updateProject(db, r.id, { name: 'Neuer Name', customer_contact_id: r.customer_contact_id }).name).toBe('Neuer Name');
   });

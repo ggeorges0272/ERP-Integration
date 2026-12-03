@@ -16,11 +16,10 @@ import {
   countries,
   createContact,
   NewContactInput,
-  pullFromSevdesk,
-  pushToSevdesk,
   resolveUnclearInvoice,
 } from './sync';
-import { SevdeskClient, DEFAULT_BASE_URL, FetchLike } from './sevdesk/client';
+import { FetchLike } from './sevdesk/client';
+import { AccountingConnector, CustomerDocument, createConnector } from './accounting';
 import { readFileSync } from 'node:fs';
 import { renderOrderPdf, renderDeliveryNotePdf, CompanyInfo, OrderTemplate, defaultHints, DEFAULT_INTRO } from './pdf';
 import { activateLicense, licenseStatus } from './license';
@@ -169,9 +168,10 @@ export class ErpService {
     this.tokens.set(token.trim());
   }
 
-  async testConnection(): Promise<{ ok: true; bookkeepingVersion: string }> {
-    const version = await this.client().getBookkeepingVersion();
-    return { ok: true, bookkeepingVersion: version };
+  async testConnection(): Promise<{ ok: true; system: string; detail: string }> {
+    const c = this.connector();
+    const { detail } = await c.testConnection();
+    return { ok: true, system: c.label, detail };
   }
 
   licenseStatus() {
@@ -260,8 +260,8 @@ export class ErpService {
   addProjectCost = (projectId: number, input: Parameters<typeof pj.addProjectCost>[2]) => pj.addProjectCost(this.db, projectId, input);
   deleteProjectCost = (costId: number) => (pj.deleteProjectCost(this.db, costId), true);
   /** Belege des Kunden aus SevDesk holen (aktualisiert verknüpfte) und zur Auswahl liefern. */
-  projectDocuments = (projectId: number) => pj.refreshProjectDocuments(this.db, this.client(), projectId);
-  linkProjectDocument = (projectId: number, doc: ReturnType<typeof pj.toDocument>) => pj.linkDocument(this.db, projectId, doc);
+  projectDocuments = (projectId: number) => pj.refreshProjectDocuments(this.db, this.connector(), projectId);
+  linkProjectDocument = (projectId: number, doc: CustomerDocument) => pj.linkDocument(this.db, projectId, doc);
   unlinkProjectDocument = (documentId: number) => (pj.unlinkDocument(this.db, documentId), true);
   setProjectDocumentCounts = (documentId: number, counts: boolean) => (pj.setDocumentCounts(this.db, documentId, counts), true);
 
@@ -338,7 +338,7 @@ export class ErpService {
   nextDeliveryNumber = () => dn.peekNextDeliveryNumber(this.db);
   setNextDeliveryNumber = (next: number) => dn.setNextDeliveryNumber(this.db, next);
   /** Positionen einer Auftragsbestätigung aus SevDesk mit offener Restmenge. */
-  deliverySourcePositions = (sevdeskOrderId: string) => dn.sourcePositions(this.db, this.client(), sevdeskOrderId);
+  deliverySourcePositions = (sevdeskOrderId: string) => dn.sourcePositions(this.db, this.connector(), sevdeskOrderId);
 
   deliveryNotePdf(id: number): Promise<Buffer> {
     const { company, tpl } = this.letterhead();
@@ -351,7 +351,10 @@ export class ErpService {
     const lines = await extractPdfLines(readFileSync(file));
     const parsed = parseQuoteText(lines);
     const supplier = matchSupplier(lines, md.listSuppliers(this.db).filter((s) => !s.deleted_in_sevdesk));
-    return { ...parsed, supplier_id: supplier?.id ?? null, supplier_name: supplier?.name ?? null };
+    const warnings = supplier
+      ? parsed.warnings
+      : [...parsed.warnings, 'Lieferant nicht erkannt – bitte auswählen (ggf. erst unter Kontakte als Lieferant anlegen).'];
+    return { ...parsed, warnings, supplier_id: supplier?.id ?? null, supplier_name: supplier?.name ?? null };
   }
 
   setSmtpPassword(password: string): void {
@@ -464,14 +467,11 @@ export class ErpService {
   }
 
   // --- Sync -------------------------------------------------------------------
-  private client(): SevdeskClient {
+  /** Adapter zum angebundenen Buchhaltungsprogramm (siehe src/core/accounting). */
+  private connector(): AccountingConnector {
     const token = this.tokens.get();
     if (!token) throw new Error('Bitte zuerst den SevDesk-API-Token in den Einstellungen hinterlegen');
-    return new SevdeskClient({
-      token,
-      baseUrl: getSetting(this.db, 'sevdesk_base_url') || DEFAULT_BASE_URL,
-      fetch: this.fetchFn,
-    });
+    return createConnector(this.db, { token, fetch: this.fetchFn });
   }
 
   /** Vollständiger Abgleich: erst Änderungen hochladen, dann Stammdaten holen. */
@@ -479,10 +479,10 @@ export class ErpService {
     if (this.syncing) return this.syncStatus();
     this.syncing = true;
     try {
-      const client = this.client();
-      const push = await pushToSevdesk(this.db, client);
-      const pull = await pullFromSevdesk(this.db, client);
-      await pj.refreshOpenProjects(this.db, client);
+      const connector = this.connector();
+      const push = await connector.push(this.db);
+      const pull = await connector.pull(this.db);
+      await pj.refreshOpenProjects(this.db, connector);
       this.lastResult =
         (push.held ? 'Übertragung angehalten (Sicherung eingespielt) · ' : `${push.processed} übertragen, ${push.failed} Fehler · `) +
         `${pull.suppliers.created + pull.suppliers.updated} Lieferanten, ${pull.articles.created + pull.articles.updated} Artikel, ${pull.contacts} Kontakte abgeglichen` +
@@ -504,7 +504,8 @@ export class ErpService {
   private kickPush(): void {
     if (!this.tokens.get() || this.syncing) return;
     this.syncing = true;
-    pushToSevdesk(this.db, this.client())
+    Promise.resolve()
+      .then(() => this.connector().push(this.db))
       .then((r) => {
         this.lastResult = r.held ? 'Übertragung angehalten (Sicherung eingespielt)' : `${r.processed} übertragen, ${r.failed} Fehler`;
         this.lastError = undefined;
