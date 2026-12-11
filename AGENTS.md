@@ -12,7 +12,8 @@ Aufbau und Abläufe für Entwickler: `docs/ENTWICKLUNG.md`.
 
 ## Review guidelines
 
-- Alle SevDesk-API-Aufrufe gehören in `src/core/sevdesk/client.ts`. Prüfe Feldnamen,
+- Fachmodule sprechen nur über `AccountingConnector` (`src/core/accounting`) mit dem
+  Buchhaltungsprogramm. Alle SevDesk-API-Aufrufe gehören in `src/core/sevdesk/client.ts`. Prüfe Feldnamen,
   Endpunkte und Enum-Werte gegen die offizielle SevDesk-API-Dokumentation.
 - Bestand wird nach SevDesk nur als Delta übertragen, nie absolut überschrieben.
 - Jede Änderung Richtung SevDesk läuft über die Outbox (`src/core/outbox.ts`), nicht direkt

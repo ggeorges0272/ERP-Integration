@@ -103,8 +103,15 @@ export function orderEditor(order: any | null, suppliers: any[], articles: any[]
   /** Angebots-PDF auslesen und leere Felder bzw. Positionen vorschlagen. */
   const readQuote = async () => {
     if (!quoteFile) return;
-    const q = await run(() => api.parseQuote(quoteFile!));
-    if (!q) return;
+    parseNote.replaceChildren(h('div', { class: 'notice' }, 'Angebot wird ausgelesen …'));
+    let q: any;
+    try {
+      q = await api.parseQuote(quoteFile!);
+    } catch (e) {
+      const msg = String((e as Error).message).replace(/^Error invoking remote method '[^']+': (Error: )?/, '');
+      parseNote.replaceChildren(h('div', { class: 'notice warn' }, `Das Angebot konnte nicht ausgelesen werden: ${msg}. Bitte die Angaben von Hand erfassen.`));
+      return;
+    }
     const filled: string[] = [];
     if (q.quote_number && !header.quote_number.value) { header.quote_number.value = q.quote_number; filled.push('Angebots-Nr.'); }
     if (q.quote_date && !(header.quote_date as HTMLInputElement).value) { (header.quote_date as HTMLInputElement).value = q.quote_date; filled.push('Datum'); }

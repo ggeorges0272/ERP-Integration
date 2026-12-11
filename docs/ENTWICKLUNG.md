@@ -20,8 +20,8 @@ Unter Windows in der PowerShell `npm.cmd` statt `npm` verwenden (Ausführungsric
 ## Architektur in drei Schichten
 
 ```
-Oberfläche (src/renderer)  ──window.erp──▶  Hauptprozess (src/main)  ──▶  Kern (src/core)  ──▶  SevDesk-API
-   kein Node-Zugriff            IPC            Fenster, Dialoge, Dateien     Fachlogik, SQLite       nur über client.ts
+Oberfläche (src/renderer) ──window.erp──▶ Hauptprozess (src/main) ──▶ Kern (src/core) ──▶ Adapter (src/core/accounting) ──▶ SevDesk-API
+   kein Node-Zugriff          IPC          Fenster, Dialoge, Dateien    Fachlogik, SQLite    je Buchhaltungsprogramm        nur über client.ts
 ```
 
 | Schicht | Ordner | Aufgabe | Test |
@@ -46,7 +46,8 @@ reicht nur durch und kümmert sich um Betriebssystem-Dinge.
 | `timesheets.ts` | Mitarbeiter und Zeiterfassung |
 | `schedule.ts` | Liefertermine und Auftragsbestätigungen |
 | `outbox.ts` | Warteschlange aller Änderungen Richtung SevDesk |
-| `sync.ts` | Abgleich: `pushToSevdesk` (Outbox abarbeiten), `pullFromSevdesk` (Stammdaten holen) |
+| `accounting/` | Zwischenschicht zum Buchhaltungsprogramm: `connector.ts` (Schnittstelle), `sevdesk.ts` (Adapter), `index.ts` (`createConnector`) |
+| `sync.ts` | SevDesk-Abgleich: `pushToSevdesk` (Outbox abarbeiten), `pullFromSevdesk` (Stammdaten holen); aufgerufen vom SevDesk-Adapter |
 | `sevdesk/client.ts` | **einzige** Stelle mit HTTP-Aufrufen an SevDesk |
 | `pdf.ts`, `quoteParser.ts`, `mail.ts` | Bestell-/Lieferschein-PDF, Angebote auslesen, Mailversand |
 | `license.ts` | Lizenzprüfung (Ed25519-signierte Schlüssel) |
@@ -105,6 +106,38 @@ Transaktion wie die lokale Änderung `enqueue(db, '<typ>', payload)` aufrufen; `
 `sync.ts` führt den Auftrag aus. Bestand wird nur als Delta übertragen. Schreibvorgänge, deren
 Antwort verloren gehen kann, setzen vorher eine Markierung (`inflight`), damit ein
 Wiederholungsversuch nichts doppelt anlegt oder bucht.
+
+### Weiteres Buchhaltungsprogramm anbinden (z. B. Lexware Office)
+
+Einkauf, Lager, Projekte und Lieferscheine sprechen nicht direkt mit SevDesk, sondern mit
+`AccountingConnector` (`src/core/accounting/connector.ts`):
+
+| Methode | Aufgabe |
+|---|---|
+| `testConnection()` | Zugangsdaten prüfen |
+| `push(db)` | Outbox-Aufträge ausführen: `create_supplier`, `create_contact`, `create_article`, `stock_delta`, `supplier_invoice` |
+| `pull(db)` | Lieferanten, Artikel, Kontakte, Firmendaten in die lokalen Tabellen holen |
+| `customerDocuments(kundeId)` | Angebote/Aufträge/Rechnungen eines Kunden für die Nachkalkulation |
+| `orderPositions(auftragId)` | Positionen einer Auftragsbestätigung für Lieferscheine |
+| `capabilities` | was das Programm kann (Lager, Auftragsbestätigungen, Eingangsbelege, Kontaktkategorien) |
+
+Vorgehen für ein neues Programm:
+
+1. HTTP-Client nach dem Muster von `sevdesk/client.ts` in einem eigenen Ordner, mit Fake für Tests
+   (Muster: `tests/fakeSevdesk.ts`).
+2. Adapter `src/core/accounting/<programm>.ts`, der `AccountingConnector` umsetzt. Die Regeln
+   aus AGENTS.md gelten weiter: Bestand nur als Delta, Write-Ahead-Markierung vor Anlagen,
+   deren Antwort verloren gehen kann.
+3. In `connector.ts` den Namen bei `AccountingSystem` ergänzen und in `index.ts` bei
+   `createConnector` eintragen. Gewählt wird über die Einstellung `accounting_system`.
+4. Was das Programm nicht kann, in `capabilities` auf `false` setzen. Lexware Office hat
+   z. B. keine Lagerbestände: `stock: false`, Bestand bleibt dann rein lokal.
+5. Die lokalen Spalten `sevdesk_id`/`sevdesk_type` bedeuten „ID/Typ im angebundenen Programm“;
+   sie werden nicht umbenannt.
+
+Noch offen für Lexware Office: Oberfläche und Outbox richten sich noch nicht nach
+`capabilities` (z. B. Lagerbuchungen ausblenden), und Einstellungen/Texte nennen noch SevDesk.
+Das kommt mit dem Lexware-Adapter.
 
 ## Debuggen
 

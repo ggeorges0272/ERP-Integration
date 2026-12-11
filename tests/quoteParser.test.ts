@@ -88,4 +88,33 @@ describe('Angebot auslesen', () => {
   it('meldet Scans ohne Text', () => {
     expect(parseQuoteText(['', ' ']).warnings[0]).toMatch(/Scan/);
   });
+  it('liest Tabellen mit Listenpreis, Rabatt, technischen Spalten und Lieferzeit', () => {
+    // Aufbau wie ein Roboter-Angebot: Menge steht vor Gewicht/Traglast, danach UVP, Rabatt, Nettopreis, Lieferzeit, Gesamt.
+    const q = parseQuoteText([
+      'Angebotsnummer 24261201-01',
+      'Nr.   Artikel #   Artikel   Stückzahl   UVB / Stückzahl   Lieferzeiten*   Gesamtpreis',
+      '1   1200000189   CR10A   1   40 kg   ±0.03mm   10 kg   1300 mm   21.100 €   40,0%   12.660 €   ca. 2 Wochen   12.660 €',
+      '2   1200000242   DT-TP10-3PE-N (Teach Pendant)   2   923 €   35,0%   600 €   ca. 2 Wochen   1.200 €',
+      '∑',
+      'Unverbindliche Preisempfehlung   22.946 €',
+      'Gesamtpreis inkl. Rabatt   13.860 €',
+      'Datum   01.12.2026',
+    ]);
+    expect(q.lines.map((l) => [l.position, l.part_number, l.description, l.quantity, l.unit_price_net, l.total_net, l.long_text])).toEqual([
+      [1, '1200000189', 'CR10A', 1, 12660, 12660, null],
+      [2, '1200000242', 'DT-TP10-3PE-N (Teach Pendant)', 2, 600, 1200, null],
+    ]);
+    expect(q.net_total).toBe(13860);
+    expect(q.quote_number).toBe('24261201-01');
+    expect(q.quote_date).toBe('2026-12-01');
+    expect(q.warnings).toEqual([]);
+  });
+  it('nimmt keine Zahlen aus der Bezeichnung als Menge, nur weil die Rechnung dann aufgeht', () => {
+    const q = parseQuoteText(['1   Motor Typ   2   1 Stk   50,00 €   100,00 €', 'Nettobetrag   100,00 €']);
+    expect(q.lines).toEqual([]);
+    // „2 Wochen“ (Lieferzeit) liefert keinen Preis
+    expect(parseQuoteText(['1   Motor   2 Stk   50,00   2 Wochen   100,00']).lines[0]).toMatchObject({ description: 'Motor', quantity: 2, unit_price_net: 50, total_net: 100 });
+    // Menge mit Messeinheit direkt vor dem Preis bleibt eine Menge
+    expect(parseQuoteText(['1   Kabel   5   m   12,00 €   60,00 €']).lines[0]).toMatchObject({ quantity: 5, unit: 'm', total_net: 60 });
+  });
 });
