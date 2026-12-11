@@ -117,4 +117,8 @@ describe('Angebot auslesen', () => {
     // Menge mit Messeinheit direkt vor dem Preis bleibt eine Menge
     expect(parseQuoteText(['1   Kabel   5   m   12,00 €   60,00 €']).lines[0]).toMatchObject({ quantity: 5, unit: 'm', total_net: 60 });
   });
+  it('wertet Platzhalter wie „tba“ nicht als Artikelnummer', () => {
+    const q = parseQuoteText(['3   tba   Welding Trolley   1   1.200 €   16,7%   1.000 €   ca. 2 Wochen   1.000 €']);
+    expect(q.lines[0]).toMatchObject({ position: 3, part_number: null, description: 'Welding Trolley', quantity: 1, total_net: 1000 });
+  });
 });
