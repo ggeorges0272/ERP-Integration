@@ -1,7 +1,7 @@
 {
   "name": "sevdesk-erp",
   "productName": "SevDesk ERP",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Lokale ERP-Erweiterung für SevDesk: Einkauf, Wareneingang, Lager",
   "main": "dist/main/main.js",
   "private": true,
@@ -14,7 +14,8 @@
     "license:keys": "node scripts/license-tool.mjs keys",
     "license:issue": "node scripts/license-tool.mjs issue",
     "dist": "npm run build && electron-builder",
-    "pretest": "node scripts/ensure-native.mjs"
+    "pretest": "node scripts/ensure-native.mjs",
+    "dist:win": "npm run build && electron-builder --win --x64 --publish never"
   },
   "dependencies": {
     "better-sqlite3": "^13.2.0",
@@ -47,7 +48,12 @@
     ],
     "win": {
       "target": [
-        "nsis"
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        }
       ]
     },
     "mac": {
@@ -64,7 +70,17 @@
     },
     "nsis": {
       "oneClick": false,
-      "allowToChangeInstallationDirectory": true
+      "perMachine": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": "always",
+      "createStartMenuShortcut": true,
+      "shortcutName": "SevDesk ERP",
+      "artifactName": "SevDesk-ERP-Setup-${version}.${ext}",
+      "installerLanguages": [
+        "de_DE"
+      ],
+      "language": "1031",
+      "deleteAppDataOnUninstall": false
     }
   },
   "engines": {

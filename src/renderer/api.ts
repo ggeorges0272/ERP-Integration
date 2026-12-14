@@ -21,6 +21,9 @@ export interface ErpBridge {
   restoreBackup(name: string | null): Promise<boolean>;
   saveDiagnostics(): Promise<string | null>;
   openLogDir(): Promise<string>;
+  openDataDir(): Promise<string>;
+  moveDataDir(): Promise<string | null>;
+  exportMovePackage(): Promise<string | null>;
 }
 // Nicht "erp" nennen: contextBridge legt window.erp als globale Bindung an.
 export const api = (window as unknown as { erp: ErpBridge }).erp;

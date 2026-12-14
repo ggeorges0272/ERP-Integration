@@ -17,7 +17,12 @@ export async function dashboardView() {
   const stat = (value: string | number, label: string) => h('div', { class: 'card stat' }, h('div', { class: 'value' }, value), h('div', { class: 'label' }, label));
   return h('div', {},
     h('h1', {}, 'Übersicht'),
-    !settings.hasToken && h('div', { class: 'card' },
+    !settings.hasToken && settings.tokenUnreadable && h('div', { class: 'card' },
+      h('strong', {}, 'Daten übernommen. '),
+      'Der SevDesk-API-Token vom alten Rechner ist hier nicht lesbar (er ist an den alten Rechner gebunden). Bitte in den ',
+      h('a', { href: '#', onclick: (e: Event) => (e.preventDefault(), go('settings')) }, 'Einstellungen'),
+      ' neu eintragen.'),
+    !settings.hasToken && !settings.tokenUnreadable && h('div', { class: 'card' },
       h('strong', {}, 'Willkommen! '),
       'Hinterlege zuerst deinen SevDesk-API-Token in den ',
       h('a', { href: '#', onclick: (e: Event) => (e.preventDefault(), go('settings')) }, 'Einstellungen'),

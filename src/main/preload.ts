@@ -20,4 +20,7 @@ contextBridge.exposeInMainWorld('erp', {
   restoreBackup: (name: string | null) => ipcRenderer.invoke('erp:restoreBackup', name),
   saveDiagnostics: () => ipcRenderer.invoke('erp:saveDiagnostics'),
   openLogDir: () => ipcRenderer.invoke('erp:openLogDir'),
+  openDataDir: () => ipcRenderer.invoke('erp:openDataDir'),
+  moveDataDir: () => ipcRenderer.invoke('erp:moveDataDir'),
+  exportMovePackage: () => ipcRenderer.invoke('erp:exportMovePackage'),
 });

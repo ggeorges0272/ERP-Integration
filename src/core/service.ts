@@ -21,6 +21,8 @@ import {
 import { FetchLike } from './sevdesk/client';
 import { AccountingConnector, CustomerDocument, createConnector } from './accounting';
 import { readFileSync } from 'node:fs';
+import { resolveDataFile } from './files';
+import { describeSummary, losesData, summarizeDb, summarizeFile } from './movePackage';
 import { renderOrderPdf, renderDeliveryNotePdf, CompanyInfo, OrderTemplate, defaultHints, DEFAULT_INTRO } from './pdf';
 import { activateLicense, licenseStatus } from './license';
 
@@ -77,6 +79,8 @@ export type EditableSetting = (typeof EDITABLE_SETTINGS)[number];
 export interface TokenStore {
   get(): string | undefined;
   set(token: string): void;
+  /** Verschlüsselt hinterlegt, aber auf diesem Rechner nicht entschlüsselbar (z. B. nach einem Umzug). */
+  unreadable?(): boolean;
 }
 
 export interface SyncStatus {
@@ -97,6 +101,8 @@ export interface AppInfo {
   version: string;
   debug: boolean;
   dataDir: string;
+  /** Woher der Datenordner kommt: Umgebungsvariable, in der App verlegt oder Standard. */
+  dataDirSource?: 'env' | 'pointer' | 'default';
   logFile: string;
 }
 
@@ -120,6 +126,8 @@ export class ErpService {
   getSettings(): Record<EditableSetting, string> & {
     hasToken: boolean;
     hasSmtpPassword: boolean;
+    tokenUnreadable: boolean;
+    smtpPasswordUnreadable: boolean;
     orderMailDefaults: { subject: string; body: string };
     companyFromSevdesk: string;
     sevclientFields: Record<string, string>;
@@ -139,6 +147,8 @@ export class ErpService {
       ...out,
       hasToken: Boolean(this.tokens.get()),
       hasSmtpPassword: Boolean(this.options.smtpPassword?.get()),
+      tokenUnreadable: Boolean(this.tokens.unreadable?.()),
+      smtpPasswordUnreadable: Boolean(this.options.smtpPassword?.unreadable?.()),
       orderMailDefaults: { subject: mail.DEFAULT_ORDER_MAIL_SUBJECT, body: mail.DEFAULT_ORDER_MAIL_BODY },
       companyFromSevdesk: getSetting(this.db, 'company_from_sevdesk') || '',
       sevclientFields,
@@ -348,7 +358,7 @@ export class ErpService {
   /** Liest ein Lieferantenangebot (PDF) und schlägt Kopfdaten, Lieferant und Positionen vor. */
   async parseQuote(file: string) {
     if (!/\.pdf$/i.test(file)) throw new Error('Auslesen geht nur bei PDF-Angeboten');
-    const lines = await extractPdfLines(readFileSync(file));
+    const lines = await extractPdfLines(readFileSync(resolveDataFile(file)));
     const parsed = parseQuoteText(lines);
     const supplier = matchSupplier(lines, md.listSuppliers(this.db).filter((s) => !s.deleted_in_sevdesk));
     const warnings = supplier
@@ -416,7 +426,7 @@ export class ErpService {
     if (!file) return '';
     try {
       const mime = /\.jpe?g$/i.test(file) ? 'image/jpeg' : 'image/png';
-      return `data:${mime};base64,${readFileSync(file).toString('base64')}`;
+      return `data:${mime};base64,${readFileSync(resolveDataFile(file)).toString('base64')}`;
     } catch {
       return '';
     }
@@ -448,7 +458,7 @@ export class ErpService {
     let logo: Buffer | undefined;
     if (s.orderLogoFile) {
       try {
-        logo = readFileSync(s.orderLogoFile);
+        logo = readFileSync(resolveDataFile(s.orderLogoFile));
       } catch {
         /* Logo fehlt: ohne Logo drucken */
       }
@@ -558,9 +568,20 @@ export class ErpService {
     return backupDirFor(this.db, this.appInfo().dataDir);
   }
 
+  /** Sicherungen; die neuesten zehn mit Inhaltsangabe, damit niemand versehentlich einen leeren Stand einspielt. */
   backups() {
     const dir = this.backupDir();
-    return { dir, custom: !!getSetting(this.db, 'backup_dir'), backups: listBackups(dir) };
+    const current = summarizeDb(this.db);
+    const backups = listBackups(dir).map((b, i) => {
+      if (i >= 10) return b;
+      try {
+        const s = summarizeFile(b.file);
+        return { ...b, content: describeSummary(s), losesData: losesData(current, s) };
+      } catch {
+        return { ...b, content: 'nicht lesbar', losesData: true };
+      }
+    });
+    return { dir, custom: !!getSetting(this.db, 'backup_dir'), current: describeSummary(current), backups };
   }
 
   createBackup = () => createBackup(this.db, this.backupDir(), 'manuell');
