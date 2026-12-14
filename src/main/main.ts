@@ -178,6 +178,9 @@ app.whenReady().then(async () => {
         (dataDirSource === 'pointer' ? `\n\n„Zurück zum Standardordner“ arbeitet wieder mit ${defaultDataDir}.` : ''),
     });
     if (response === 1 && dataDirSource === 'pointer') {
+      // Der Stand im Standardordner ist älter; seine offenen Aufträge können vom verlegten Ordner aus
+      // längst übertragen sein: wie beim Wiederherstellen anhalten.
+      if (hasDatabase(defaultDataDir)) holdPendingOutbox(join(defaultDataDir, DB_FILE));
       writePointer(defaultDataDir, null);
       app.relaunch();
     }
