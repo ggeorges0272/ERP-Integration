@@ -5,7 +5,7 @@ import { basename, join, resolve, sep } from 'node:path';
 import { getSetting, openDatabase, setSetting, DB } from '../core/db';
 import { ErpService, IPC_METHODS, TokenStore } from '../core/service';
 import { createFileLogger, getLogger, setLogger } from '../core/logger';
-import { backupDirFor, createBackup, dailyBackupIfDue, finishRestore, listBackups, stageRestore } from '../core/backup';
+import { backupDirFor, createBackup, dailyBackupIfDue, finishRestore, holdPendingOutbox, listBackups, stageRestore } from '../core/backup';
 import { diagnosticReport } from '../core/diagnostics';
 import { chooseDataDir, copyDataDir, DB_FILE, hasDatabase, writePointer } from '../core/dataDir';
 import { relativizeStoredPaths, resolveDataFile, setDataDir, toStoredPath } from '../core/files';
@@ -101,6 +101,9 @@ const { dir: chosenDataDir, source: dataDirSource } = chooseDataDir(defaultDataD
 let dataDirError: Error | undefined;
 if (dataDirSource !== 'default') {
   try {
+    // Ein in der App gewählter Ordner muss samt Datenbank da sein. Sonst ist z. B. das Netzlaufwerk
+    // nicht verbunden; ein neu angelegter leerer Ordner würde stillschweigend einen zweiten Datenstand beginnen.
+    if (dataDirSource === 'pointer' && !hasDatabase(chosenDataDir)) throw new Error('keine Datenbank gefunden');
     mkdirSync(chosenDataDir, { recursive: true });
     app.setPath('userData', chosenDataDir);
   } catch (e) {
@@ -168,8 +171,16 @@ async function selfTest(dataDir: string): Promise<void> {
 app.whenReady().then(async () => {
   if (process.argv.includes('--selbsttest')) return selfTest(app.getPath('userData'));
   if (dataDirError) {
-    dialog.showErrorBox('Datenordner nicht erreichbar',
-      `Der Datenordner ${chosenDataDir} ist nicht erreichbar (${dataDirError.message}).\n\nIst das Netzlaufwerk verbunden? Danach die App neu starten.`);
+    const { response } = await dialog.showMessageBox({
+      type: 'error', title: 'Datenordner nicht erreichbar', buttons: dataDirSource === 'pointer' ? ['Beenden', 'Zurück zum Standardordner'] : ['Beenden'], defaultId: 0, cancelId: 0,
+      message: `Der Datenordner ${chosenDataDir} ist nicht erreichbar (${dataDirError.message}).`,
+      detail: `Ist das Netzlaufwerk bzw. der Ordner verbunden? Dann „Beenden“ und die App neu starten.` +
+        (dataDirSource === 'pointer' ? `\n\n„Zurück zum Standardordner“ arbeitet wieder mit ${defaultDataDir}.` : ''),
+    });
+    if (response === 1 && dataDirSource === 'pointer') {
+      writePointer(defaultDataDir, null);
+      app.relaunch();
+    }
     app.quit();
     return;
   }
@@ -527,12 +538,15 @@ app.whenReady().then(async () => {
         detail: `Dort: ${describeSummary(there)}\nAktuell: ${describeSummary(current)}\n\nDer aktuelle Ordner bleibt unverändert liegen, wird aber nicht mehr benutzt. Die App startet neu.`,
       });
       if (response !== 1) return null;
+      // Der Stand dort kann noch Aufträge enthalten, die inzwischen von hier aus übertragen wurden
+      // (z. B. ein Bestandsdelta): wie beim Wiederherstellen anhalten, bis sie geprüft sind.
+      holdPendingOutbox(join(target, DB_FILE));
     } else {
       const { response } = await dialog.showMessageBox(win!, {
         type: 'question', buttons: ['Abbrechen', 'Kopieren und wechseln'], defaultId: 1, cancelId: 0,
         title: 'Datenordner verlegen',
         message: `Daten nach ${target} kopieren und künftig dort arbeiten?`,
-        detail: `Kopiert werden Datenbank (${describeSummary(current)}), Belege, Angebote, Auftragsbestätigungen, Logo und Sicherungen. Der alte Ordner ${dataDir} bleibt als Kopie liegen und kann später gelöscht werden. Die App startet neu.`,
+        detail: `Kopiert werden Datenbank (${describeSummary(current)}), Belege, Angebote, Auftragsbestätigungen, Logo und Sicherungen. Der alte Ordner ${dataDir} bleibt als Kopie liegen.${resolve(dataDir) === resolve(defaultDataDir) ? ` Bitte die Datei datenordner.json darin nicht löschen: sie merkt sich den neuen Ort.` : ''} Die App startet neu.`,
       });
       if (response !== 1) return null;
       copyDataDir(service.db, dataDir, target);

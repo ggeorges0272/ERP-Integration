@@ -5,7 +5,8 @@ import { join } from 'node:path';
 import Database from 'better-sqlite3';
 import { getSetting, openDatabase, setSetting } from '../src/core/db';
 import { setLogger } from '../src/core/logger';
-import { finishRestore, stageRestore } from '../src/core/backup';
+import { finishRestore, holdPendingOutbox, stageRestore } from '../src/core/backup';
+import { enqueue, outboxHeldSince } from '../src/core/outbox';
 import { legacyToRelative, relativizeStoredPaths, resolveDataFile, setDataDir, toStoredPath } from '../src/core/files';
 import { createMovePackage, describeSummary, isMovePackage, losesData, summarizeDb, summarizeFile, unpackMovePackage } from '../src/core/movePackage';
 import { chooseDataDir, copyDataDir, readPointer, writePointer } from '../src/core/dataDir';
@@ -145,6 +146,12 @@ describe('Datenordner', () => {
     expect(existsSync(join(from, 'belege', 'r.pdf'))).toBe(true);
     expect(() => copyDataDir(db, from, to)).toThrow(/bereits eine Datenbank/);
     expect(() => copyDataDir(db, from, join(from, 'unter'))).toThrow(/nicht im alten/);
+    // Zurückwechseln auf einen alten Stand mit offenen Aufträgen: Übertragung anhalten
+    enqueue(db, 'stock_delta', { articleId: 1, delta: 5 });
     db.close();
+    expect(holdPendingOutbox(join(from, 'erp.sqlite'))).toEqual({ pending: 2 }); // Lieferant anlegen + Bestandsdelta
+    const old = openDatabase(join(from, 'erp.sqlite'));
+    expect(outboxHeldSince(old)).toBeTruthy();
+    old.close();
   });
 });

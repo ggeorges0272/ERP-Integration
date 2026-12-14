@@ -75,7 +75,10 @@ Standard ist `C:\Users\<Name>\AppData\Roaming\SevDesk ERP`.
 
 **Datenordner verlegen …** kopiert alles in einen anderen Ordner (z. B. `C:\Opt\ERP\Daten`) und
 arbeitet künftig dort. Liegen im gewählten Ordner schon Daten, fragt die App, ob sie diese benutzen
-soll, und zeigt, was drin ist. Der alte Ordner bleibt als Kopie liegen.
+soll, und zeigt, was drin ist. Der alte Ordner bleibt als Kopie liegen. Liegt der alte Ordner am
+Standardort, darin die Datei `datenordner.json` nicht löschen: sie merkt sich den neuen Ort.
+Ist der gewählte Ordner beim Start nicht erreichbar (z. B. Netzlaufwerk getrennt), meldet die App das,
+statt mit leeren Daten zu starten.
 
 Die Datenbank (`erp.sqlite`) nicht von Hand kopieren, solange die App läuft. Für Umzug und
 Sicherung immer die Knöpfe in der App benutzen.
