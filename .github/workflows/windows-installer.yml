@@ -3,6 +3,12 @@ name: Windows-Installer
 # kompiliertem better-sqlite3) und prüft das gepackte Programm mit einem Selbsttest.
 # - bei jedem Pull Request und von Hand (Actions › Windows-Installer › Run workflow): Download unter „Artifacts“
 # - bei einem Tag v* (z. B. v0.2.0): zusätzlich als GitHub-Release
+# Signierung (Azure Artifact Signing, früher „Trusted Signing“): nur bei Tag und „Run workflow“,
+# und nur wenn die Zugangsdaten hinterlegt sind (Settings › Secrets and variables › Actions):
+#   Secrets:   AZURE_TENANT_ID, AZURE_CLIENT_ID, AZURE_CLIENT_SECRET
+#   Variables: AZURE_SIGNING_ENDPOINT (z. B. https://weu.codesigning.azure.net/),
+#              AZURE_SIGNING_ACCOUNT, AZURE_SIGNING_PROFILE, AZURE_SIGNING_PUBLISHER (Firmenname
+#              genau wie im Zertifikat). Fehlt etwas, wird wie bisher unsigniert gebaut.
 on:
   pull_request:
   workflow_dispatch:
@@ -23,10 +29,51 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npm test
-      - name: Installer bauen
-        run: npm run dist:win
+      - name: Installer bauen (signiert, wenn Zugangsdaten hinterlegt)
+        id: build
+        shell: pwsh
         env:
           CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+          # Pull Requests bauen immer unsigniert: spart Signaturen und hält die Zugangsdaten aus PR-Läufen heraus.
+          SIGNIEREN_ERLAUBT: ${{ github.event_name != 'pull_request' }}
+          AZURE_TENANT_ID: ${{ github.event_name != 'pull_request' && secrets.AZURE_TENANT_ID || '' }}
+          AZURE_CLIENT_ID: ${{ github.event_name != 'pull_request' && secrets.AZURE_CLIENT_ID || '' }}
+          AZURE_CLIENT_SECRET: ${{ github.event_name != 'pull_request' && secrets.AZURE_CLIENT_SECRET || '' }}
+          SIGN_ENDPOINT: ${{ vars.AZURE_SIGNING_ENDPOINT }}
+          SIGN_ACCOUNT: ${{ vars.AZURE_SIGNING_ACCOUNT }}
+          SIGN_PROFILE: ${{ vars.AZURE_SIGNING_PROFILE }}
+          SIGN_PUBLISHER: ${{ vars.AZURE_SIGNING_PUBLISHER }}
+        run: |
+          $werte = @($env:AZURE_TENANT_ID, $env:AZURE_CLIENT_ID, $env:AZURE_CLIENT_SECRET,
+                     $env:SIGN_ENDPOINT, $env:SIGN_ACCOUNT, $env:SIGN_PROFILE, $env:SIGN_PUBLISHER)
+          $vollstaendig = -not ($werte | Where-Object { [string]::IsNullOrWhiteSpace($_) })
+          if ($env:SIGNIEREN_ERLAUBT -eq 'true' -and $vollstaendig) {
+            Write-Host "Signiere mit Azure Artifact Signing (Herausgeber: $env:SIGN_PUBLISHER)"
+            npm run dist:win -- `
+              "-c.win.azureSignOptions.endpoint=$env:SIGN_ENDPOINT" `
+              "-c.win.azureSignOptions.codeSigningAccountName=$env:SIGN_ACCOUNT" `
+              "-c.win.azureSignOptions.certificateProfileName=$env:SIGN_PROFILE" `
+              "-c.win.azureSignOptions.publisherName=$env:SIGN_PUBLISHER"
+            if ($LASTEXITCODE -ne 0) { throw "Signierter Build fehlgeschlagen (Exit-Code $LASTEXITCODE)" }
+            "signiert=true" >> $env:GITHUB_OUTPUT
+          } else {
+            if ($env:SIGNIEREN_ERLAUBT -eq 'true') {
+              Write-Host "::warning::Keine (vollständigen) Signier-Zugangsdaten hinterlegt – Installer wird UNSIGNIERT gebaut."
+            }
+            npm run dist:win
+            if ($LASTEXITCODE -ne 0) { throw "Build fehlgeschlagen (Exit-Code $LASTEXITCODE)" }
+            "signiert=false" >> $env:GITHUB_OUTPUT
+          }
+      - name: Signatur prüfen
+        if: steps.build.outputs.signiert == 'true'
+        shell: pwsh
+        run: |
+          $dateien = @(Get-ChildItem release\*.exe) + @(Get-Item 'release\win-unpacked\SevDesk ERP.exe')
+          foreach ($f in $dateien) {
+            $sig = Get-AuthenticodeSignature $f.FullName
+            Write-Host "$($f.Name): $($sig.Status) – $($sig.SignerCertificate.Subject)"
+            if ($sig.Status -ne 'Valid') { throw "Ungültige oder fehlende Signatur: $($f.Name) ($($sig.Status))" }
+          }
       - name: Selbsttest des gepackten Programms
         shell: pwsh
         run: |
@@ -45,4 +92,4 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" release/*.exe --title "SevDesk ERP $GITHUB_REF_NAME" --notes "Installer für Windows. Einfach herunterladen und doppelklicken; vorhandene Daten bleiben erhalten."
+        run: gh release create "$GITHUB_REF_NAME" release/*.exe --title "SevDesk ERP $GITHUB_REF_NAME" --notes "Installer für Windows$([ '${{ steps.build.outputs.signiert }}' = 'true' ] && echo ' (signiert)' || echo ' (unsigniert)'). Einfach herunterladen und doppelklicken; vorhandene Daten bleiben erhalten."
