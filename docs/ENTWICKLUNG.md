@@ -15,7 +15,10 @@ npm start -- --debug      # mit ausführlichem Log und Entwicklerwerkzeugen
 ```
 
 Unter Windows in der PowerShell `npm.cmd` statt `npm` verwenden (Ausführungsrichtlinie).
-`ERP_DATA_DIR` legt den Datenordner fest, `ERP_DEBUG=1` schaltet den Debug-Modus ein.
+`ERP_DATA_DIR` legt den Datenordner fest (hat Vorrang vor „Datenordner verlegen“ in der App),
+`ERP_DEBUG=1` schaltet den Debug-Modus ein. Neue Dateien im Datenordner immer mit `toStoredPath`
+speichern und mit `resolveDataFile` lesen (`src/core/files.ts`), nie absolute Pfade in die Datenbank.
+Neue Unterordner in `DATA_SUBDIRS` eintragen, damit Umzugspaket und Pfadumstellung sie kennen.
 
 ## Architektur in drei Schichten
 
@@ -52,6 +55,9 @@ reicht nur durch und kümmert sich um Betriebssystem-Dinge.
 | `pdf.ts`, `quoteParser.ts`, `mail.ts` | Bestell-/Lieferschein-PDF, Angebote auslesen, Mailversand |
 | `license.ts` | Lizenzprüfung (Ed25519-signierte Schlüssel) |
 | `logger.ts`, `backup.ts`, `diagnostics.ts` | Log mit Rotation, Datensicherung, Diagnosebericht |
+| `files.ts` | Dateipfade relativ zum Datenordner speichern (`toStoredPath`) und auflösen (`resolveDataFile`); alte absolute Pfade umstellen |
+| `movePackage.ts` | Umzugspaket (DB + Dateien in einer SQLite-Datei `.erpumzug`), Inhaltsangabe von Sicherungen, Schutz vor leerem Stand (`losesData`) |
+| `dataDir.ts` | Wahl des Datenordners (ERP_DATA_DIR › Verweisdatei › Standard), Datenordner verlegen |
 
 ### Oberfläche (`src/renderer`)
 
@@ -147,7 +153,7 @@ Das kommt mit dem Lexware-Adapter.
 | Debug-Modus | `--debug` oder `ERP_DEBUG=1`: jeder IPC-Aufruf und jede SevDesk-Anfrage mit Dauer im Log, DevTools offen |
 | Entwicklerwerkzeuge | jederzeit `Strg+Umschalt+I` |
 | Fehler der Oberfläche | landen automatisch im Log (Kategorie `renderer`) |
-| Diagnosebericht | Einstellungen › Datensicherung & Support; enthält Versionen, Schema, Zähler, Warteschlange, Logauszug, keine Geschäftsdaten und Geheimnisse |
+| Diagnosebericht | Einstellungen › Datenordner, Umzug & Sicherung › Support; enthält Versionen, Schema, Zähler, Warteschlange, Logauszug, keine Geschäftsdaten und Geheimnisse |
 | Synchronisation | Seite „Synchronisation“ zeigt Warteschlange, Fehler und Protokoll |
 
 Im Code `getLogger().info|warn|error|debug(kategorie, meldung, daten)` verwenden. Felder wie

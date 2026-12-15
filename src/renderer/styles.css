@@ -103,3 +103,4 @@ table.timesheet tfoot th { border-top: 2px solid var(--line); }
 .note-dot { color: var(--accent); margin-left: 2px; cursor: help; }
 .scroll-x { overflow-x: auto; }
 .notice + .card { margin-top: 12px; }
+.warn-text { color: var(--danger); font-weight: 600; }

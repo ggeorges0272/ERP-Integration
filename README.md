@@ -27,8 +27,10 @@ npm start         # App starten
 ```
 
 Datenbank und Belege liegen standardmäßig im Benutzerordner (Windows: `%APPDATA%\SevDesk ERP`).
-Ein anderer Ort lässt sich über die Umgebungsvariable `ERP_DATA_DIR` festlegen, z. B. unter Windows
-einmalig `setx ERP_DATA_DIR C:\Opt\ERP\Daten` (wirkt in neu geöffneten Fenstern).
+Ein anderer Ort lässt sich in der App unter **Einstellungen › Datenordner verlegen …** wählen
+(Verweisdatei `datenordner.json` im Standardordner). Für Entwickler hat die Umgebungsvariable
+`ERP_DATA_DIR` Vorrang. Dateipfade (Belege, Angebote, Logo) stehen relativ zum Datenordner in der
+Datenbank; ältere absolute Pfade stellt die App beim Start um.
 
 Projektaufbau:
 
@@ -71,14 +73,27 @@ npm run license:issue -- "Kunde GmbH"                 # unbefristete Lizenz
 (wird committet) und den privaten nach `license-private-key.pem` (**nie committen, sicher
 sichern** – ohne ihn können keine Lizenzen mehr ausgestellt werden).
 
+## Installation für Anwender
+
+Anleitung ohne Entwicklerwerkzeuge (Installieren, Umzug auf neuen Rechner, Sicherung):
+[docs/ANLEITUNG-BUERO.md](docs/ANLEITUNG-BUERO.md).
+
 ## Installer bauen
 
-```bash
-npm run dist      # erzeugt Installer im Ordner release/
-```
+Der Windows-Installer `SevDesk-ERP-Setup-<Version>.exe` entsteht automatisch auf GitHub
+(Workflow „Windows-Installer“, Windows-Rechner mit fertig kompiliertem better-sqlite3 und Selbsttest
+des gepackten Programms):
 
-Windows-Installer am besten auf Windows bauen, macOS-Images auf einem Mac. Für den Verkauf
-sollten die Installer signiert werden (Windows-Codesigning-Zertifikat, Apple Developer ID).
+- bei jedem Pull Request und über **Actions › Windows-Installer › Run workflow**: Download unter
+  „Artifacts“ des Laufs,
+- bei einem Tag `v*`: als GitHub-Release. Ablauf: `version` in `package.json` erhöhen, mergen,
+  dann `git tag v0.2.0 && git push origin v0.2.0`.
+
+Lokal: `npm run dist:win` (auf Windows) bzw. `npm run dist` für das eigene System; Ergebnis in
+`release/`. Der Installer braucht keine Adminrechte (Installation je Benutzer), legt Desktop- und
+Startmenü-Verknüpfung an und lässt die Daten bei Update und Deinstallation unangetastet.
+Für den Verkauf sollten die Installer signiert werden (Windows-Codesigning-Zertifikat, Apple
+Developer ID); bis dahin zeigt Windows SmartScreen „Unbekannter Herausgeber“.
 
 ## Offene Punkte
 

@@ -121,6 +121,15 @@ export function stageRestore(source: string, dbFile: string): string {
 export function finishRestore(staged: string, dbFile: string, now = new Date()): { pending: number } {
   for (const ext of ['-wal', '-shm']) rmSync(dbFile + ext, { force: true });
   renameSync(staged, dbFile);
+  return holdPendingOutbox(dbFile, now);
+}
+
+/**
+ * Hält die Übertragung zu SevDesk an, wenn die Datenbank offene oder fehlgeschlagene Aufträge hat.
+ * Für Datenstände, die eine Weile nicht benutzt wurden (Sicherung, alter Datenordner): die Aufträge
+ * könnten von einem anderen Stand aus längst übertragen worden sein.
+ */
+export function holdPendingOutbox(dbFile: string, now = new Date()): { pending: number } {
   const db = new Database(dbFile);
   try {
     const hasOutbox = db.prepare(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'sync_outbox'`).get();

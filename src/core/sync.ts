@@ -19,6 +19,7 @@ import {
 } from './sevdesk/client';
 import { readFileSync } from 'node:fs';
 import { basename } from 'node:path';
+import { resolveDataFile } from './files';
 import { randomUUID } from 'node:crypto';
 
 /**
@@ -392,8 +393,8 @@ async function processEntry(
       }
       let filename: string | undefined;
       if (inv.file_path) {
-        const data = readFileSync(inv.file_path);
-        filename = await client.uploadVoucherFile(basename(inv.file_path), new Uint8Array(data));
+        const data = readFileSync(resolveDataFile(inv.file_path));
+        filename = await client.uploadVoucherFile(basename(inv.file_path.replace(/\\/g, '/')), new Uint8Array(data));
       }
       const breakdown: { taxRate: number; net: number }[] = JSON.parse(inv.tax_breakdown);
       // Vor dem Write-Ahead-Marker ermitteln: ein Fehler hier ist eindeutig wiederholbar.

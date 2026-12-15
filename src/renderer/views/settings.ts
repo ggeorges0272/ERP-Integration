@@ -34,18 +34,34 @@ export const REASON: Record<string, string> = { taeglich: 'täglich', manuell: '
 /** Datensicherung, Diagnosebericht und Programminfo. */
 export async function maintenanceCard() {
   const [info, b] = await Promise.all([
-    api.call<{ version: string; debug: boolean; dataDir: string }>('appInfo'),
-    api.call<{ dir: string; custom: boolean; backups: { name: string; created: string; reason: string; size: number }[] }>('backups'),
+    api.call<{ version: string; debug: boolean; dataDir: string; dataDirSource?: string }>('appInfo'),
+    api.call<{ dir: string; custom: boolean; current: string;
+      backups: { name: string; created: string; reason: string; size: number; content?: string; losesData?: boolean }[] }>('backups'),
   ]);
   const size = (n: number) => `${(n / 1024 / 1024).toLocaleString('de-DE', { maximumFractionDigits: 1 })} MB`;
   const when = (iso: string) => `${deDate(iso.slice(0, 10))} ${iso.slice(11, 16)}`;
   const list = b.backups.length
-    ? h('table', {}, h('thead', {}, h('tr', {}, h('th', {}, 'Erstellt'), h('th', {}, 'Anlass'), h('th', { class: 'num' }, 'Größe'), h('th', {}))),
+    ? h('table', {}, h('thead', {}, h('tr', {}, h('th', {}, 'Erstellt'), h('th', {}, 'Anlass'), h('th', {}, 'Inhalt'), h('th', { class: 'num' }, 'Größe'), h('th', {}))),
       h('tbody', {}, b.backups.slice(0, 10).map((x) => h('tr', {}, h('td', {}, when(x.created)), h('td', {}, REASON[x.reason] ?? x.reason),
+        h('td', { class: x.losesData ? 'small warn-text' : 'small', title: x.losesData ? 'Enthält deutlich weniger Daten als der aktuelle Stand' : '' },
+          x.content ?? ''),
         h('td', { class: 'num' }, size(x.size)),
         h('td', {}, h('button', { class: 'secondary small-btn', onclick: () => run(() => api.restoreBackup(x.name)) }, 'Wiederherstellen'))))))
     : h('p', { class: 'muted small' }, 'Noch keine Sicherung vorhanden.');
-  return h('div', { class: 'card' }, h('h2', { class: 'mt0' }, 'Datensicherung & Support'),
+  const dirSource = info.dataDirSource === 'env' ? ' (festgelegt über Umgebungsvariable ERP_DATA_DIR)'
+    : info.dataDirSource === 'pointer' ? ' (in der App verlegt)' : ' (Standard)';
+  return h('div', { class: 'card' }, h('h2', { class: 'mt0' }, 'Datenordner, Umzug & Sicherung'),
+    h('h3', { class: 'mt0' }, 'Datenordner'),
+    h('p', { class: 'small' }, h('strong', {}, info.dataDir), h('span', { class: 'muted' }, dirSource)),
+    h('p', { class: 'muted small' }, `Hier liegen Datenbank, Belege, Angebote, Auftragsbestätigungen und Logo. Aktueller Stand: ${b.current}.`),
+    h('div', { class: 'toolbar' },
+      h('button', { class: 'secondary', onclick: () => run(() => api.openDataDir()) }, 'Ordner öffnen'),
+      h('button', { class: 'secondary', disabled: info.dataDirSource === 'env', onclick: () => run(() => api.moveDataDir()) }, 'Datenordner verlegen …')),
+    h('h3', {}, 'Umzug auf einen neuen Rechner'),
+    h('p', { class: 'muted small' }, 'Das Umzugspaket ist eine einzige Datei mit allen Daten und Dateien. Auf dem neuen Rechner SevDesk ERP installieren und beim ersten Start „Daten vom alten Rechner übernehmen“ wählen (oder hier „Sicherung oder Umzugspaket einspielen“). SevDesk-Token und SMTP-Passwort danach neu eintragen.'),
+    h('div', { class: 'toolbar' },
+      h('button', { class: 'secondary', onclick: () => run(() => api.exportMovePackage()) }, 'Umzugspaket erstellen …')),
+    h('h3', {}, 'Sicherungen'),
     h('p', { class: 'muted small' }, `Die App sichert die Datenbank täglich beim Start und vor jedem Update; die letzten 30 Sicherungen bleiben erhalten. Ordner: ${b.dir}`),
     list,
     b.backups.length > 10 && h('p', { class: 'muted small' }, `… und ${b.backups.length - 10} ältere im Sicherungsordner.`),
@@ -54,7 +70,7 @@ export async function maintenanceCard() {
       h('button', { class: 'secondary', onclick: () => run(() => api.openBackupDir()) }, 'Ordner öffnen'),
       h('button', { class: 'secondary', onclick: async () => { if (await run(() => api.chooseBackupDir(), 'Sicherungsordner geändert')) go('settings'); } }, 'Anderen Ordner wählen …'),
       b.custom && h('button', { class: 'secondary', onclick: async () => { if (await run(() => api.call('resetBackupDir'), 'Standardordner wieder aktiv')) go('settings'); } }, 'Standardordner'),
-      h('button', { class: 'secondary', onclick: () => run(() => api.restoreBackup(null)) }, 'Aus Datei wiederherstellen …')),
+      h('button', { class: 'secondary', onclick: () => run(() => api.restoreBackup(null)) }, 'Sicherung oder Umzugspaket einspielen …')),
     h('h3', {}, 'Support'),
     h('p', { class: 'muted small' }, 'Bei einem Problem den Diagnosebericht speichern und an den Support schicken. Er enthält Versionen, Zähler, Fehlermeldungen und das Protokoll, aber keine Passwörter, keine Stammdatenlisten und keine Belege.'),
     h('div', { class: 'toolbar' },
@@ -67,7 +83,7 @@ export async function settingsView() {
   const [s, lic, nextNo, logoUrl, nextDn] = await Promise.all([
     api.call('getSettings'), api.call('licenseStatus'), api.call('nextOrderNumber'), api.call<string>('orderLogoPreview'), api.call('nextDeliveryNumber'),
   ]);
-  const token = h('input', { type: 'password', placeholder: s.hasToken ? '•••••••• (hinterlegt)' : 'API-Token aus SevDesk' });
+  const token = h('input', { type: 'password', placeholder: s.hasToken ? '•••••••• (hinterlegt)' : s.tokenUnreadable ? 'Token vom alten Rechner nicht lesbar – bitte neu eintragen' : 'API-Token aus SevDesk' });
   const inp = (name: string, extra: Record<string, any> = {}) => h('input', { name, value: s[name] ?? '', ...extra });
   // Firmendaten kommen aus SevDesk (Einstellungen › Unternehmen). Gesperrt ist nur, was SevDesk tatsächlich liefert;
   // Felder ohne Wert in SevDesk (z. B. Fax, Finanzamt) bleiben hier änderbar.
@@ -157,7 +173,7 @@ export async function settingsView() {
     field('Standard-Zahlungsbedingungen', inp('order_default_payment_terms', { placeholder: 'z. B. 30 Tage netto' })));
   const licKey = h('textarea', { placeholder: 'Lizenzschlüssel einfügen' });
   const md = s.orderMailDefaults ?? {};
-  const smtpPass = h('input', { type: 'password', placeholder: s.hasSmtpPassword ? '•••••••• (hinterlegt)' : 'Passwort des Postfachs' });
+  const smtpPass = h('input', { type: 'password', placeholder: s.hasSmtpPassword ? '•••••••• (hinterlegt)' : s.smtpPasswordUnreadable ? 'Passwort vom alten Rechner nicht lesbar – bitte neu eintragen' : 'Passwort des Postfachs' });
   const smtpBox = h('div', { class: 'form' },
     field('SMTP-Server', inp('smtp_host', { placeholder: 'z. B. smtp.office365.com' })),
     field('Port', inp('smtp_port', { type: 'number', placeholder: '587' })),
