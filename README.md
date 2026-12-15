@@ -92,11 +92,12 @@ des gepackten Programms):
 Lokal: `npm run dist:win` (auf Windows) bzw. `npm run dist` für das eigene System; Ergebnis in
 `release/`. Der Installer braucht keine Adminrechte (Installation je Benutzer), legt Desktop- und
 Startmenü-Verknüpfung an und lässt die Daten bei Update und Deinstallation unangetastet.
-Für den Verkauf sollten die Installer signiert werden (Windows-Codesigning-Zertifikat, Apple
-Developer ID); bis dahin zeigt Windows SmartScreen „Unbekannter Herausgeber“.
+Signierung unter Windows: Der Workflow signiert über Azure Artifact Signing, sobald die
+Zugangsdaten hinterlegt sind, siehe [docs/SIGNIEREN.md](docs/SIGNIEREN.md). Ohne sie zeigt Windows
+SmartScreen „Unbekannter Herausgeber“. (macOS: Apple Developer ID steht noch aus.)
 
 ## Offene Punkte
 
 - Test mit einem echten SevDesk-Konto (Feldnamen stammen aus der API-Dokumentation)
-- Code-Signierung und automatische Updates
+- Code-Signierung für macOS und automatische Updates
 - Bestellung direkt per E-Mail versenden

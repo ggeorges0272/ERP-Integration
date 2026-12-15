@@ -52,7 +52,8 @@ describe('Angebot auslesen', () => {
       { position: 3, part_number: null, description: 'Verpackung pauschal', long_text: null, quantity: 1, unit: 'psch', unit_price_net: 150, total_net: 150 },
     ]);
     expect(matchSupplier(lines, [{ id: 1, name: 'Festo AG' }, { id: 2, name: 'Vinyas Mechanical Engineering GmbH' }])?.id).toBe(2);
-  });
+    // Erstes Laden von pdfkit + pdfjs dauert auf dem Windows-Runner gut 5 s (Standard-Limit 5 s).
+  }, 30_000);
 
   it('übernimmt nur Zeilen, deren Rechnung aufgeht, und warnt bei Abweichung zur Summe', () => {
     const q = parseQuoteText([

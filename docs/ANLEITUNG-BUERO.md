@@ -10,7 +10,7 @@ das Programm installieren, auf einen neuen Rechner umziehen und Daten sichern.
 1. Die Datei **`SevDesk-ERP-Setup-<Version>.exe`** besorgen (vom Chef, vom Netzlaufwerk oder per Mail).
 2. Doppelklicken.
    - Erscheint „Der Computer wurde durch Windows geschützt“: auf **Weitere Informationen** und dann
-     **Trotzdem ausführen** klicken. (Das Programm ist noch nicht von Microsoft signiert.)
+     **Trotzdem ausführen** klicken. (Kann bei unsignierten oder ganz neuen Versionen vorkommen.)
 3. Den Schritten folgen. Administratorrechte sind nicht nötig.
 4. Auf dem Desktop und im Startmenü erscheint **SevDesk ERP**.
 
