@@ -254,6 +254,9 @@ function parsePositionLine(line: string): { line: ParsedQuoteLine; mismatch: { l
   if (head.length >= 2 && /^[A-Z0-9][\w\-./]*\d[\w\-./]*$/i.test(head[0]) && !/\s/.test(head[0])) {
     partNumber = head[0];
     head = head.slice(1);
+  } else if (head.length >= 2 && /^(?:tba|tbd|n\.?\s?a\.?|k\.?\s?a\.?|-+|–)$/i.test(head[0])) {
+    // Platzhalter in der Artikelnummer-Spalte („to be announced“ o. ä.): keine Artikelnummer
+    head = head.slice(1);
   }
   const description = head.join(' ').replace(/\s+/g, ' ').trim();
   if (!description || /^(?:pos|menge|anzahl|einzelpreis|gesamt)/i.test(description)) return null;
